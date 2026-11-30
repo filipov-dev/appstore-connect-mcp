@@ -15,20 +15,28 @@
 //! умолчанию — нет: App Store Connect даёт скачать ключ только один раз, и файл может
 //! быть единственной резервной копией). Без терминала (CI, скрипты) вопроса нет и файл
 //! не трогается.
+//!
+//! Настройки сервера команды `auth` не меняют (это делает только `ui`), а `auth status`
+//! показывает действующие. `auth logout --forget` удаляет профиль вместе с одобренными
+//! правами.
 
 use std::path::PathBuf;
 
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 use appstore_connect_api::auth::{AuthError, KEYRING_SERVICE, KeyStore, KeyringStore};
-use appstore_connect_api::{ApiKey, Issuer};
+use appstore_connect_api::{AccessLevel, ApiKey, Issuer};
+use appstore_connect_mcp_core::{ALL_TOOLSETS, FilePolicy, ToolRegistry, access_name};
 use clap::{Args, Subcommand};
+use mcp_kit::approval::{self, ApprovalError, ApprovalState, ApprovalStore};
 
 pub use super::ProfileArg;
+use super::{serve, tools};
+use crate::clients::EXE_STEM;
 use crate::login::{
     Guide, KeyInput, offer_to_delete_key_file, offer_vendor_number, remember_key, store_new_key,
 };
 use crate::profiles::{
-    DEFAULT_PROFILE, ProfileRepo, validate_profile_name, validate_vendor_number,
+    DEFAULT_PROFILE, ProfileRepo, ProfileSettings, validate_profile_name, validate_vendor_number,
 };
 use crate::ui::{SilentUi, TerminalUi, Ui};
 
@@ -42,6 +50,11 @@ again.
 With --no-input (alias --silent) nothing is asked and no browser is opened: pass --key-file, \
 --issuer-id or --individual (unless saved in the profile) and --key-id (unless the file is \
 named AuthKey_<KEYID>.p8). Without a terminal (CI, scripts) there is no guide either.
+
+A new profile is read-only, and the agent enables toolsets on demand. login does not change \
+the settings of an existing profile: change the access and the other settings in \
+`appstore-connect-mcp ui`. --vendor-number is saved together with a new key; to add only the \
+number and keep the stored key, use `appstore-connect-mcp connect <CLIENT> --vendor-number`.
 
 Links open in the default browser; over SSH, without a graphical session or with --no-browser \
 they are only printed.";
@@ -60,13 +73,19 @@ pub enum AuthCommand {
     /// Replaces the stored key of the profile if there is one. Missing values are asked for
     /// in a terminal; the Key ID defaults to the one in the file name AuthKey_<KEYID>.p8.
     Login(LoginArgs),
-    /// Show the profile, its Key ID, key type and whether the key is stored, and check the
-    /// key with GET /v1/apps?limit=1.
+    /// Show the key of the profile and the settings in effect, and check the key with
+    /// GET /v1/apps?limit=1.
     ///
-    /// The key and the JWT are never printed. Exits with an error if the profile is
-    /// incomplete, the key is missing or the check fails.
+    /// Shows the Key ID, the key type and whether the key is stored; the access and its
+    /// approval on this Mac, the toolsets, the custom tools files, the limits and the
+    /// directories for local files. The key and the JWT are never printed. Exits with an
+    /// error if the profile is incomplete, the key is missing, the check fails or the
+    /// settings do not let the server start.
     Status(StatusArgs),
     /// Remove the stored API key of the profile from the system keychain.
+    ///
+    /// The settings of the profile and the approval of its access stay. With --forget they
+    /// are removed too, the approval first.
     Logout(LogoutArgs),
 }
 
@@ -128,7 +147,7 @@ pub struct StatusArgs {
 pub struct LogoutArgs {
     #[command(flatten)]
     pub profile: ProfileArg,
-    /// Also remove the profile settings from profiles.toml.
+    /// Also remove the profile from profiles.toml and the approval of its access.
     #[arg(long)]
     pub forget: bool,
 }
@@ -137,6 +156,7 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<()> {
     let store = KeyringStore;
     let repo = ProfileRepo::open_default()?;
     let mut ui = TerminalUi;
+    let approvals = approval::platform_store(EXE_STEM);
     match command {
         AuthCommand::Login(args) => {
             let verifier = (!args.no_verify).then(ApiVerifier::new).transpose()?;
@@ -148,15 +168,21 @@ pub async fn run(command: AuthCommand) -> anyhow::Result<()> {
             status(
                 &store,
                 &repo,
+                approvals.as_deref(),
                 verifier.as_ref(),
                 &mut ui,
                 &args.profile.profile,
             )
             .await
         }
-        AuthCommand::Logout(args) => {
-            logout(&store, &repo, &mut ui, &args.profile.profile, args.forget)
-        }
+        AuthCommand::Logout(args) => logout(
+            &store,
+            &repo,
+            approvals.as_deref(),
+            &mut ui,
+            &args.profile.profile,
+            args.forget,
+        ),
     }
 }
 
@@ -170,7 +196,9 @@ pub async fn login<V: KeyVerifier>(
 ) -> anyhow::Result<()> {
     let profile = args.profile.profile.as_str();
     validate_profile_name(profile)?;
-    let mut settings = repo.get(profile)?.unwrap_or_default();
+    let mut settings = repo
+        .get(profile)?
+        .unwrap_or_else(ProfileSettings::new_profile);
     let input = args.key_input();
     input.validate()?;
     let vendor_number = args
@@ -226,13 +254,10 @@ fn show_next_steps(ui: &mut dyn Ui, profile: &str) {
     ));
 }
 
-fn yes_no(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
-}
-
 pub async fn status<V: KeyVerifier>(
     store: &dyn KeyStore,
     repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
     verifier: Option<&V>,
     ui: &mut dyn Ui,
     profile: &str,
@@ -328,42 +353,208 @@ pub async fn status<V: KeyVerifier>(
         "Vendor:    {}",
         settings.vendor_number.as_deref().unwrap_or("-")
     ));
-    if saved.is_some() {
-        // Действующий уровень, как у `serve`: удаление подразумевает запись.
-        ui.say(&format!("Write:     {}", yes_no(settings.writes_allowed())));
-        ui.say(&format!(
-            "Delete:    {}",
-            yes_no(settings.allow_destructive)
-        ));
-        let toolsets = if settings.toolsets.is_empty() {
-            "default".to_owned()
-        } else {
-            settings.toolsets.join(",")
-        };
-        ui.say(&format!("Toolsets:  {toolsets}"));
-    } else {
-        ui.say("Settings:  none (read-only defaults)");
+    if saved.is_none() {
+        ui.say("Settings:  none saved (defaults)");
     }
+    let settings_problems = show_settings(repo, approvals, ui, profile, &settings);
     ui.say(&format!("Profiles:  {}", repo.path().display()));
 
+    let mut fixes = Vec::new();
+    if !problems.is_empty() {
+        fixes.push(format!(
+            "the key with `{EXE_STEM} auth login --profile {profile}`"
+        ));
+    }
+    if !settings_problems.is_empty() {
+        fixes.push(format!("the settings with `{EXE_STEM} ui`"));
+    }
+    problems.extend(settings_problems);
     if !problems.is_empty() {
         bail!(
-            "profile `{profile}` is not ready: {}. Fix it with `appstore-connect-mcp auth login \
-             --profile {profile}`",
-            problems.join("; ")
+            "profile `{profile}` is not ready: {}. Fix {}",
+            problems.join("; "),
+            fixes.join(" and ")
         );
     }
     Ok(())
 }
 
+/// Показывает настройки, с которыми запустится сервер: те же проверки, что при запуске, без
+/// ключа и сети. Возвращает то, что не даёт серверу запуститься.
+fn show_settings(
+    repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
+    ui: &mut dyn Ui,
+    profile: &str,
+    settings: &ProfileSettings,
+) -> Vec<String> {
+    let config = settings.config();
+    let mut problems = Vec::new();
+    let mut access = mcp_kit::ProfileAccess::read_only();
+    match approval::verify(approvals, profile, &config.access) {
+        Ok(verified) => {
+            let level = serve::api_level(verified.effective.level);
+            ui.say(&format!(
+                "Access:    {} ({})",
+                access_name(level),
+                access_description(level)
+            ));
+            ui.say(&format!("Approval:  {}", approval_text(&verified.state)));
+            if let Some(warning) = verified.warning(EXE_STEM, profile) {
+                ui.say(&format!("Warning:   {warning}"));
+            }
+            access = verified.effective;
+        }
+        Err(err) => {
+            ui.say(&format!("Access:    invalid ({err})"));
+            problems.push(err.to_string());
+        }
+    }
+    match FilePolicy::with_defaults(&access.allow_path) {
+        Ok(files) => ui.say(&format!("Files:     {}", files.describe_roots())),
+        Err(err) => {
+            ui.say(&format!("Files:     invalid ({err})"));
+            problems.push(err.to_string());
+        }
+    }
+    let limits = &config.limits;
+    ui.say(&format!(
+        "Limits:    {} s per request, {} bytes per response",
+        limits.timeout_secs(),
+        limits.response_bytes()
+    ));
+    ui.say(&format!(
+        "Logs:      {}",
+        match &limits.log_level {
+            Some(level) => level.clone(),
+            None => format!("RUST_LOG, otherwise {}", serve::DEFAULT_LOG_LEVEL),
+        }
+    ));
+    ui.say(&format!(
+        "Dynamic:   {}",
+        if config.dynamic_toolsets {
+            "on (the agent enables toolsets on demand)"
+        } else {
+            "off"
+        }
+    ));
+    let user_file = tools::user_tools_file(repo);
+    ui.say(&format!(
+        "Tools:     {}{}",
+        user_file.display(),
+        if user_file.exists() {
+            ""
+        } else {
+            " (not found)"
+        }
+    ));
+    for file in &config.tools_file {
+        ui.say(&format!("           {}", file.display()));
+    }
+
+    let registry = serve::server_options(&config, access.level, repo).and_then(|options| {
+        let registry = ToolRegistry::new(&options).map_err(|err| anyhow!(err))?;
+        Ok((options, registry))
+    });
+    match registry {
+        Ok((options, registry)) => {
+            let enabled = registry.enabled_toolsets();
+            let toolsets = if enabled.len() == appstore_connect_api::spec::toolsets().len() {
+                ALL_TOOLSETS.to_owned()
+            } else if enabled.is_empty() {
+                "none at start".to_owned()
+            } else {
+                enabled.join(",")
+            };
+            let default = if options.toolsets.is_none() && !options.dynamic_toolsets {
+                " (default)"
+            } else {
+                ""
+            };
+            ui.say(&format!("Toolsets:  {toolsets}{default}"));
+            let custom = options
+                .custom_tools
+                .iter()
+                .filter(|tool| registry.get(&tool.name).is_some())
+                .count();
+            ui.say(&format!(
+                "Enabled:   {} tools; custom tools: {} defined, {custom} enabled",
+                registry.len(),
+                options.custom_tools.len()
+            ));
+        }
+        Err(err) => {
+            ui.say(&format!("Enabled:   the server cannot start: {err:#}"));
+            problems.push(format!("{err:#}"));
+        }
+    }
+    problems
+}
+
+/// Состояние одобрения прав для людей.
+fn approval_text(state: &ApprovalState) -> String {
+    match state {
+        ApprovalState::NotRequired => {
+            "not used on this platform (the key's role limits the access)".to_owned()
+        }
+        ApprovalState::ReadOnly => "not needed (read-only)".to_owned(),
+        ApprovalState::Approved => "approved on this Mac".to_owned(),
+        ApprovalState::Missing => "not approved on this Mac".to_owned(),
+        ApprovalState::Exceeds { approved } => {
+            format!("only `{}` is approved on this Mac", approved.summary())
+        }
+        ApprovalState::Unavailable(reason) => format!("cannot read the keychain: {reason}"),
+    }
+}
+
+fn access_description(access: AccessLevel) -> &'static str {
+    match access {
+        AccessLevel::Read => "read tools only",
+        AccessLevel::Write => "read and write tools, no delete",
+        AccessLevel::Destructive => "read, write and delete tools",
+    }
+}
+
+/// Удаляет ключ профиля, а с `forget` — профиль целиком: сначала одобренные права, даже
+/// если профиля в файле уже нет, затем ключ и настройки. Одобрение не удалилось — остаётся
+/// всё. Без `forget` настройки и одобрение не меняются.
 pub fn logout(
     store: &dyn KeyStore,
     repo: &ProfileRepo,
+    approvals: Option<&dyn ApprovalStore>,
     ui: &mut dyn Ui,
     profile: &str,
     forget: bool,
 ) -> anyhow::Result<()> {
     validate_profile_name(profile)?;
+    if !forget {
+        return remove_key(store, ui, profile);
+    }
+    let removed = approval::forget_with(approvals, profile, || -> anyhow::Result<()> {
+        remove_key(store, ui, profile)?;
+        if repo.remove(profile)? {
+            ui.say(&format!(
+                "Profile `{profile}` removed from {}.",
+                repo.path().display()
+            ));
+        } else {
+            ui.say(&format!("Profile `{profile}` has no saved settings."));
+        }
+        Ok(())
+    });
+    removed.map_err(|err| {
+        if err.is::<ApprovalError>() {
+            err.context(format!(
+                "cannot remove the approved access of profile `{profile}`; nothing was removed, \
+                 run the command again"
+            ))
+        } else {
+            err
+        }
+    })
+}
+
+fn remove_key(store: &dyn KeyStore, ui: &mut dyn Ui, profile: &str) -> anyhow::Result<()> {
     match store.delete(profile) {
         Ok(()) => ui.say(&format!(
             "API key of profile `{profile}` removed from the system keychain. If the key is no \
@@ -375,16 +566,6 @@ pub fn logout(
         }
         Err(err) => return Err(err.into()),
     }
-    if forget {
-        if repo.remove(profile)? {
-            ui.say(&format!(
-                "Profile `{profile}` removed from {}.",
-                repo.path().display()
-            ));
-        } else {
-            ui.say(&format!("Profile `{profile}` has no saved settings."));
-        }
-    }
     Ok(())
 }
 
@@ -394,6 +575,8 @@ mod tests {
 
     use appstore_connect_api::PrivateKeyPem;
     use appstore_connect_api::auth::MemoryStore;
+    use mcp_kit::approval::testing::MemoryStore as MemoryApprovals;
+    use mcp_kit::{Limits, ProfileAccess, ProfileConfig};
     use serde_json::json;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -459,7 +642,7 @@ mod tests {
     async fn login_status_logout_with_flags() {
         let s = setup();
         let mut ui = ScriptedUi::default();
-        let err = status(&s.store, &s.repo, Some(&verifier()), &mut ui, "ci")
+        let err = status(&s.store, &s.repo, None, Some(&verifier()), &mut ui, "ci")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("not ready"), "{err}");
@@ -500,13 +683,13 @@ mod tests {
         assert_eq!(saved.key_id.as_deref(), Some("TESTKEY123"));
         assert_eq!(saved.issuer_id.as_deref(), Some(ISSUER));
         assert_eq!(saved.vendor_number.as_deref(), Some("80000001"));
-        assert!(!saved.allow_write);
+        assert_eq!(saved.config(), ProfileSettings::new_profile().config());
         // Ключ в файл профилей не пишется.
         let file = fs::read_to_string(s.repo.path()).unwrap();
         assert!(!file.contains("PRIVATE KEY"), "{file}");
 
         let mut ui = ScriptedUi::default();
-        status(&s.store, &s.repo, Some(&verifier()), &mut ui, "ci")
+        status(&s.store, &s.repo, None, Some(&verifier()), &mut ui, "ci")
             .await
             .unwrap();
         let text = ui.text();
@@ -520,12 +703,15 @@ mod tests {
             text.contains("Check:     ok, GET /v1/apps?limit=1 returned HTTP 200"),
             "{text}"
         );
-        assert!(text.contains("Write:     no"), "{text}");
+        assert!(
+            text.contains("Access:    read-only (read tools only)"),
+            "{text}"
+        );
         assert!(!text.contains("PRIVATE KEY"), "{text}");
 
         // --no-verify: только хранилище, без запроса.
         let mut ui = ScriptedUi::default();
-        status::<FakeVerifier>(&s.store, &s.repo, None, &mut ui, "ci")
+        status::<FakeVerifier>(&s.store, &s.repo, None, None, &mut ui, "ci")
             .await
             .unwrap();
         assert!(
@@ -535,10 +721,10 @@ mod tests {
         );
 
         let mut ui = ScriptedUi::default();
-        logout(&s.store, &s.repo, &mut ui, "ci", false).unwrap();
+        logout(&s.store, &s.repo, None, &mut ui, "ci", false).unwrap();
         assert!(!s.store.contains("ci").unwrap());
         assert!(s.repo.get("ci").unwrap().is_some());
-        let err = status::<FakeVerifier>(&s.store, &s.repo, None, &mut ui, "ci")
+        let err = status::<FakeVerifier>(&s.store, &s.repo, None, None, &mut ui, "ci")
             .await
             .unwrap_err();
         assert!(
@@ -548,9 +734,258 @@ mod tests {
 
         // Повторный logout — не ошибка; --forget удаляет настройки.
         let mut ui = ScriptedUi::default();
-        logout(&s.store, &s.repo, &mut ui, "ci", true).unwrap();
+        logout(&s.store, &s.repo, None, &mut ui, "ci", true).unwrap();
         assert!(ui.text().contains("No API key stored"));
         assert_eq!(s.repo.get("ci").unwrap(), None);
+    }
+
+    /// Профиль `ci` с ключом и настройками `settings`.
+    fn saved(settings: ProfileSettings) -> Setup {
+        let s = setup();
+        s.store
+            .set("ci", &PrivateKeyPem::parse(&generated_key_pem()).unwrap())
+            .unwrap();
+        let settings = ProfileSettings {
+            key_id: Some("TESTKEY123".into()),
+            issuer_id: Some(ISSUER.into()),
+            ..settings
+        };
+        s.repo.upsert("ci", settings).unwrap();
+        s
+    }
+
+    /// Вывод `auth status --no-verify` и его результат.
+    async fn offline_status(
+        s: &Setup,
+        approvals: Option<&dyn ApprovalStore>,
+    ) -> (String, anyhow::Result<()>) {
+        let mut ui = ScriptedUi::default();
+        let result =
+            status::<FakeVerifier>(&s.store, &s.repo, approvals, None, &mut ui, "ci").await;
+        (ui.text(), result)
+    }
+
+    #[tokio::test]
+    async fn login_and_logout_keep_the_settings_of_the_profile() {
+        let s = saved(ProfileSettings {
+            allow_write: true,
+            toolsets: vec!["builds".into()],
+            timeout: Some(30),
+            ..ProfileSettings::default()
+        });
+        let before = s.repo.settings("ci").unwrap().config();
+        let approvals = MemoryApprovals::default();
+        approvals.save("ci", &before.access).unwrap();
+
+        let mut ui = ScriptedUi::default();
+        logout(&s.store, &s.repo, Some(&approvals), &mut ui, "ci", false).unwrap();
+        assert_eq!(s.repo.settings("ci").unwrap().config(), before);
+        assert!(approvals.load("ci").unwrap().is_some());
+
+        let (key_file, _) = s.key_file("AuthKey_TESTKEY123.p8");
+        let login_args = LoginArgs {
+            key_file: Some(key_file),
+            ..args("ci")
+        };
+        login(
+            &s.store,
+            &s.repo,
+            Some(&verifier()),
+            &mut ui,
+            &Guide::none(),
+            &login_args,
+        )
+        .await
+        .unwrap();
+        assert!(s.store.contains("ci").unwrap());
+        assert_eq!(s.repo.settings("ci").unwrap().config(), before);
+    }
+
+    #[test]
+    fn forget_removes_the_approval_first() {
+        let access = ProfileAccess::new(mcp_kit::AccessLevel::Write, vec![]);
+        let settings = || ProfileSettings {
+            allow_write: true,
+            ..ProfileSettings::default()
+        };
+
+        // Одобрение не удалить: остаются и ключ, и настройки.
+        let s = saved(settings());
+        let broken = MemoryApprovals {
+            broken: true,
+            ..Default::default()
+        };
+        broken.save("ci", &access).unwrap();
+        let mut ui = ScriptedUi::default();
+        let err = logout(&s.store, &s.repo, Some(&broken), &mut ui, "ci", true).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("nothing was removed"),
+            "{err:#}"
+        );
+        assert!(s.store.contains("ci").unwrap());
+        assert!(s.repo.get("ci").unwrap().is_some());
+        assert!(ui.output.is_empty(), "{}", ui.text());
+
+        // Повтор, когда хранилище снова доступно.
+        let approvals = MemoryApprovals {
+            broken: false,
+            ..broken
+        };
+        logout(&s.store, &s.repo, Some(&approvals), &mut ui, "ci", true).unwrap();
+        assert_eq!(approvals.load("ci").unwrap(), None);
+        assert!(!s.store.contains("ci").unwrap());
+        assert_eq!(s.repo.get("ci").unwrap(), None);
+
+        // Профиля в файле нет, а одобрение осталось.
+        approvals.save("ci", &access).unwrap();
+        logout(&s.store, &s.repo, Some(&approvals), &mut ui, "ci", true).unwrap();
+        assert_eq!(approvals.load("ci").unwrap(), None);
+        assert!(ui.text().contains("has no saved settings"), "{}", ui.text());
+    }
+
+    #[tokio::test]
+    async fn status_shows_the_default_settings() {
+        let s = saved(ProfileSettings::default());
+        let (text, result) = offline_status(&s, None).await;
+        result.unwrap();
+        for line in [
+            "Access:    read-only (read tools only)",
+            "Approval:  not used on this platform",
+            "Limits:    60 s per request, 262144 bytes per response",
+            "Logs:      RUST_LOG, otherwise warn",
+            "Dynamic:   off",
+            "tools.toml (not found)",
+            "Toolsets:  apps,versions-review,builds,testflight (default)",
+            "custom tools: 0 defined, 0 enabled",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        assert!(!text.contains("PRIVATE KEY"), "{text}");
+
+        // Без профиля в файле видны настройки по умолчанию.
+        let (text, result) = offline_status(&setup(), None).await;
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("auth login --profile ci"), "{err}");
+        assert!(!err.contains("appstore-connect-mcp ui"), "{err}");
+        assert!(text.contains("Settings:  none saved"), "{text}");
+        assert!(text.contains("Access:    read-only"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn status_shows_the_settings_in_effect() {
+        let s = saved(ProfileSettings::default());
+        let files = s.dir.path().canonicalize().unwrap().join("files");
+        fs::create_dir(&files).unwrap();
+        let project = s.dir.path().join("project.toml");
+        fs::write(&project, tools::tests::SAMPLE).unwrap();
+        let mut settings = s.repo.settings("ci").unwrap();
+        settings.set_config(&ProfileConfig {
+            access: ProfileAccess::new(mcp_kit::AccessLevel::Destructive, vec![files.clone()]),
+            toolsets: vec![ALL_TOOLSETS.into()],
+            dynamic_toolsets: true,
+            tools_file: vec![project.clone()],
+            limits: Limits {
+                timeout: Some(30),
+                max_response_bytes: Some(1000),
+                log_level: Some("info".into()),
+            },
+        });
+        s.repo.upsert("ci", settings.clone()).unwrap();
+        // На Windows canonicalize даёт verbatim-путь (`\\?\C:\…`), а в выводе он без префикса.
+        let files = files.display().to_string();
+        let files = files.strip_prefix(r"\\?\").unwrap_or(&files);
+        let project = project.display().to_string();
+
+        let (text, result) = offline_status(&s, None).await;
+        result.unwrap();
+        for line in [
+            "Access:    destructive (read, write and delete tools)",
+            "Limits:    30 s per request, 1000 bytes per response",
+            "Logs:      info",
+            "Dynamic:   on",
+            "Toolsets:  all",
+            "custom tools: 2 defined, 2 enabled",
+            files,
+            &project,
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+
+        // Неодобренные права не действуют: показаны действующие и предупреждение.
+        let approvals = MemoryApprovals::default();
+        let (text, result) = offline_status(&s, Some(&approvals)).await;
+        result.unwrap();
+        for line in [
+            "Access:    read-only",
+            "Approval:  not approved on this Mac",
+            "Warning:   profile `ci`",
+            "custom tools: 2 defined, 1 enabled",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        assert!(
+            !text
+                .lines()
+                .any(|l| l.starts_with("Files:") && l.contains(files)),
+            "{text}"
+        );
+        let write = ProfileAccess::new(mcp_kit::AccessLevel::Write, vec![]);
+        approvals.save("ci", &write).unwrap();
+        let (text, _) = offline_status(&s, Some(&approvals)).await;
+        assert!(text.contains("Access:    write"), "{text}");
+        assert!(
+            text.contains("Approval:  only `write` is approved on this Mac"),
+            "{text}"
+        );
+
+        // С наборами по запросу без выбора при запуске не включён ни один.
+        settings.toolsets = vec![];
+        settings.tools_file = vec![];
+        s.repo.upsert("ci", settings).unwrap();
+        let (text, _) = offline_status(&s, None).await;
+        assert!(text.contains("Toolsets:  none at start"), "{text}");
+        assert!(text.contains("Enabled:   5 tools;"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn status_reports_settings_that_stop_the_server() {
+        for (settings, expected) in [
+            (
+                ProfileSettings {
+                    toolsets: vec!["nope".into()],
+                    ..ProfileSettings::default()
+                },
+                "unknown toolset `nope`",
+            ),
+            (
+                ProfileSettings {
+                    tools_file: vec!["tools.toml".into()],
+                    ..ProfileSettings::default()
+                },
+                "must be an absolute path",
+            ),
+            (
+                ProfileSettings {
+                    allow_path: vec!["files".into()],
+                    ..ProfileSettings::default()
+                },
+                "must be an absolute path",
+            ),
+        ] {
+            let s = saved(settings);
+            let (text, result) = offline_status(&s, None).await;
+            assert!(text.contains(expected), "{expected}: {text}");
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(expected), "{expected}: {err}");
+            assert!(err.contains("`appstore-connect-mcp ui`"), "{err}");
+            assert!(!err.contains("auth login"), "{err}");
+        }
+
+        let s = saved(ProfileSettings::default());
+        fs::write(tools::user_tools_file(&s.repo), "[[tools]\n").unwrap();
+        let (text, result) = offline_status(&s, None).await;
+        assert!(text.contains("invalid tools file"), "{text}");
+        assert!(result.is_err());
     }
 
     #[tokio::test]
@@ -811,7 +1246,7 @@ mod tests {
         assert_eq!(saved.issuer_id, None);
 
         let mut ui = ScriptedUi::default();
-        status::<FakeVerifier>(&s.store, &s.repo, None, &mut ui, "solo")
+        status::<FakeVerifier>(&s.store, &s.repo, None, None, &mut ui, "solo")
             .await
             .unwrap();
         assert!(ui.text().contains("Key type:  individual"), "{}", ui.text());
@@ -953,7 +1388,7 @@ mod tests {
             .set("old", &PrivateKeyPem::parse(&generated_key_pem()).unwrap())
             .unwrap();
         let mut ui = ScriptedUi::default();
-        let err = status(&s.store, &s.repo, Some(&verifier()), &mut ui, "old")
+        let err = status(&s.store, &s.repo, None, Some(&verifier()), &mut ui, "old")
             .await
             .unwrap_err();
         assert!(
@@ -962,12 +1397,11 @@ mod tests {
         );
         let text = ui.text();
         assert!(text.contains("Check:     failed"), "{text}");
-        assert!(text.contains("Write:     yes"), "{text}");
-        assert!(text.contains("Delete:    yes"), "{text}");
+        assert!(text.contains("Access:    destructive"), "{text}");
 
         fs::write(s.repo.path(), "[profiles.old]\nissuer_id = \"x\"\n").unwrap();
         let mut ui = ScriptedUi::default();
-        let err = status::<FakeVerifier>(&s.store, &s.repo, None, &mut ui, "old")
+        let err = status::<FakeVerifier>(&s.store, &s.repo, None, None, &mut ui, "old")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("invalid Issuer ID"), "{err}");
@@ -1014,9 +1448,16 @@ mod tests {
         assert!(ui.text().contains("the key sees 0 apps"), "{}", ui.text());
 
         let mut ui = ScriptedUi::default();
-        status(&s.store, &s.repo, Some(&api), &mut ui, DEFAULT_PROFILE)
-            .await
-            .unwrap();
+        status(
+            &s.store,
+            &s.repo,
+            None,
+            Some(&api),
+            &mut ui,
+            DEFAULT_PROFILE,
+        )
+        .await
+        .unwrap();
         let text = ui.text();
         assert!(text.contains("Check:     ok"), "{text}");
         assert!(!text.contains("Bearer"), "{text}");

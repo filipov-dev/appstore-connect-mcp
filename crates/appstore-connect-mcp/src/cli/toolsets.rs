@@ -13,10 +13,11 @@ use clap::Args;
 #[derive(Debug, Args)]
 #[command(after_help = "\
 READ, WRITE and DESTRUCTIVE count the tools of each access level (operation tools and \
-composite tools). A read-only server registers the READ tools of its toolsets, --allow-write \
-adds the WRITE tools and --allow-destructive the DESTRUCTIVE ones. `api_search` and \
+composite tools). With read access the server registers the READ tools of its toolsets, with \
+write access also the WRITE tools, and with destructive access all of them. `api_search` and \
 `api_request` are always registered and belong to no toolset. DEFAULT marks the toolsets \
-enabled without --toolsets.")]
+enabled when the profile does not choose any. The access and the toolsets of a profile are \
+changed in `appstore-connect-mcp ui`.")]
 pub struct ToolsetsArgs {}
 
 pub fn run(_args: ToolsetsArgs) -> anyhow::Result<()> {

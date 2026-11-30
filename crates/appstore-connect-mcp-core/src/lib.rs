@@ -10,15 +10,15 @@
 //! - [`response`] — представление ответа API (с постраничной выдачей) в результате инструмента;
 //! - [`flatten`] — аргумент `flatten`: связанные объекты из `included` на место ссылок;
 //! - [`error`] — ошибки вызова с текстом для агента;
-//! - [`toolsets`] — наборы инструментов (`--toolsets`) и набор по умолчанию;
+//! - [`toolsets`] — наборы инструментов и наборы по умолчанию;
 //! - [`files`] — политика доступа к локальным файлам ([`FilePolicy`]);
 //! - [`composite`] — составные инструменты и их контракт с сервером;
 //! - [`prompts`] — MCP-промпты для частых сценариев;
 //! - [`redact`] — вырезание учётных данных, подписанных адресов и большого содержимого;
 //! - [`jq`] — фильтр ответа в стиле jq (аргумент `jq`);
 //! - [`custom_tools`] — пользовательские инструменты из `tools.toml`;
-//! - [`dynamic_toolsets`] — `list_toolsets`, `enable_toolset`, `disable_toolset` (режим
-//!   `--dynamic-toolsets`).
+//! - [`dynamic_toolsets`] — `list_toolsets`, `enable_toolset`, `disable_toolset`
+//!   (наборы по запросу).
 //!
 //! Транспорт (stdio) и CLI живут в крейте `appstore-connect-mcp`, клиент API —
 //! в `appstore-connect-api`.
@@ -108,30 +108,5 @@ impl Default for ServerOptions {
             composite_tools: composite::all(),
             prompts: prompts::all(),
         }
-    }
-}
-
-/// Уровень доступа по флагам `--allow-write` и `--allow-destructive`: удаление подразумевает
-/// запись. Единое правило для `serve`, статуса и профилей.
-pub fn access_from_flags(allow_write: bool, allow_destructive: bool) -> AccessLevel {
-    if allow_destructive {
-        AccessLevel::Destructive
-    } else if allow_write {
-        AccessLevel::Write
-    } else {
-        AccessLevel::Read
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn destructive_implies_write() {
-        assert_eq!(access_from_flags(false, false), AccessLevel::Read);
-        assert_eq!(access_from_flags(true, false), AccessLevel::Write);
-        assert_eq!(access_from_flags(false, true), AccessLevel::Destructive);
-        assert_eq!(access_from_flags(true, true), AccessLevel::Destructive);
     }
 }

@@ -4,8 +4,8 @@
 //! Файл пользователя `tools.toml` лежит в каталоге конфигурации рядом с `profiles.toml`
 //! (`~/.config/appstore-connect-mcp/tools.toml`, с учётом `XDG_CONFIG_HOME` и `%APPDATA%`) и
 //! читается всегда, если он есть. Другие файлы (например, из репозитория проекта) — только
-//! по явному `--tools-file`: файл из клонированного репозитория — недоверенный ввод и не
-//! должен молча добавлять инструменты.
+//! если они добавлены в профиль (`tools_file`): файл из клонированного репозитория —
+//! недоверенный ввод и не должен молча добавлять инструменты.
 //!
 //! Проверку определений и имён выполняет ядро (`appstore_connect_mcp_core::custom_tools`);
 //! имена сверяются и с составными инструментами сервера.
@@ -17,6 +17,7 @@ use appstore_connect_mcp_core::custom_tools::check_names;
 use appstore_connect_mcp_core::{CustomTool, CustomToolsFile, access_name, composite};
 use clap::{Args, Subcommand};
 
+use super::ProfileArg;
 use crate::profiles::ProfileRepo;
 
 /// Имя файла пользовательских инструментов в каталоге конфигурации.
@@ -24,7 +25,7 @@ pub const TOOLS_FILE: &str = "tools.toml";
 
 #[derive(Debug, Subcommand)]
 pub enum ToolsCommand {
-    /// List the custom tools defined in the user file and in --tools-file files.
+    /// List the custom tools: the user file and the files of the profile.
     List(FilesArgs),
     /// Validate custom tool files: operations, fixed arguments, `jq` filters and names.
     Check(FilesArgs),
@@ -33,8 +34,8 @@ pub enum ToolsCommand {
 #[derive(Debug, Args)]
 #[command(after_help = "\
 The user file tools.toml next to profiles.toml (~/.config/appstore-connect-mcp/tools.toml) is \
-always read when it exists. Pass the same --tools-file options as to `serve` to include more \
-files.
+always read when it exists. Other files are read when they are added to the profile: \
+`appstore-connect-mcp ui`, tab 2 (Settings), key t.
 
 Format:
 
@@ -53,25 +54,26 @@ Format:
 `appstore-connect-mcp toolsets`); `args` are fixed arguments of that tool, which the agent \
 cannot override; `jq` is an optional filter for the response.")]
 pub struct FilesArgs {
-    /// Additional custom tools file, as passed to `serve --tools-file`. Repeatable.
-    #[arg(long, value_name = "PATH")]
-    pub tools_file: Vec<PathBuf>,
+    #[command(flatten)]
+    pub profile: ProfileArg,
 }
 
 pub fn run(command: ToolsCommand) -> anyhow::Result<()> {
-    let repo = ProfileRepo::open_default()?;
-    let default = user_tools_file(&repo);
-    match command {
-        ToolsCommand::List(args) => {
-            let tools = load(Some(&default), &args.tools_file)?;
-            print!("{}", render(&tools, &default));
-        }
-        ToolsCommand::Check(args) => {
-            let tools = load(Some(&default), &args.tools_file)?;
-            print!("{}", check_report(&tools, &default, &args.tools_file));
-        }
-    }
+    print!("{}", report(&ProfileRepo::open_default()?, &command)?);
     Ok(())
+}
+
+/// Что печатает команда: те же файлы и проверки, что при запуске `serve` с этим профилем.
+fn report(repo: &ProfileRepo, command: &ToolsCommand) -> anyhow::Result<String> {
+    let (ToolsCommand::List(args) | ToolsCommand::Check(args)) = command;
+    let config = repo.settings(&args.profile.profile)?.config();
+    config.validate().map_err(|err| anyhow!(err))?;
+    let default = user_tools_file(repo);
+    let tools = load(Some(&default), &config.tools_file)?;
+    Ok(match command {
+        ToolsCommand::List(_) => render(&tools, &default),
+        ToolsCommand::Check(_) => check_report(&tools, &default, &config.tools_file),
+    })
 }
 
 /// Файл пользователя: `tools.toml` в каталоге файла профилей.
@@ -148,8 +150,8 @@ fn render(tools: &[CustomTool], default: &Path) -> String {
         ));
     }
     out.push_str(
-        "\nTools above the server's access level (--allow-write, --allow-destructive) are not \
-         registered.\n",
+        "\nTools above the access of the profile are not registered; change the access in \
+         `appstore-connect-mcp ui`.\n",
     );
     out
 }
@@ -188,6 +190,7 @@ pub(crate) mod tests {
     use appstore_connect_api::AccessLevel;
 
     use super::*;
+    use crate::profiles::ProfileSettings;
 
     pub(crate) const SAMPLE: &str = r#"
 [[tools]]
@@ -247,6 +250,56 @@ operation = "create_beta_group"
     }
 
     #[test]
+    fn reads_the_user_file_and_the_files_of_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ProfileRepo::in_dir(dir.path());
+        let command = |check: bool, profile: &str| {
+            let args = FilesArgs {
+                profile: ProfileArg {
+                    profile: profile.into(),
+                },
+            };
+            let command = if check {
+                ToolsCommand::Check(args)
+            } else {
+                ToolsCommand::List(args)
+            };
+            report(&repo, &command)
+        };
+        let user = "[[tools]]\nname = \"app\"\ndescription = \"d\"\noperation = \"get_app\"\n";
+        write(dir.path(), TOOLS_FILE, user);
+        let project = write(dir.path(), "project.toml", SAMPLE);
+        let settings = ProfileSettings {
+            tools_file: vec![project.clone()],
+            ..ProfileSettings::default()
+        };
+        repo.upsert("work", settings).unwrap();
+
+        // Профиля нет в файле: только файл пользователя.
+        let list = command(false, "new").unwrap();
+        assert!(list.contains("get_app"), "{list}");
+        assert!(!list.contains("recent_builds"), "{list}");
+        let list = command(false, "work").unwrap();
+        assert!(list.contains("recent_builds"), "{list}");
+        assert!(list.contains("`appstore-connect-mcp ui`"), "{list}");
+        let check = command(true, "work").unwrap();
+        assert!(check.contains("tools.toml: OK, 1 tool(s)"), "{check}");
+        assert!(check.contains("project.toml: OK, 2 tool(s)"), "{check}");
+
+        std::fs::remove_file(&project).unwrap();
+        let err = command(true, "work").unwrap_err().to_string();
+        assert!(err.contains("project.toml"), "{err}");
+        let relative = ProfileSettings {
+            tools_file: vec!["project.toml".into()],
+            ..ProfileSettings::default()
+        };
+        repo.upsert("work", relative).unwrap();
+        let err = command(false, "work").unwrap_err().to_string();
+        assert!(err.contains("absolute path"), "{err}");
+        assert!(command(false, "bad name").is_err());
+    }
+
+    #[test]
     fn reports_errors_with_file_name() {
         let dir = tempfile::tempdir().unwrap();
         let bad_toml = write(dir.path(), "a.toml", "[[tools]\nname = 1");
@@ -274,7 +327,7 @@ operation = "create_beta_group"
         let err = load(None, &[missing]).unwrap_err().to_string();
         assert!(err.contains("cannot read"), "{err}");
 
-        // Файл пользователя, переданный ещё и через `--tools-file`, читается один раз.
+        // Файл пользователя, добавленный ещё и в профиль, читается один раз.
         let user = write(dir.path(), "tools.toml", SAMPLE);
         assert_eq!(
             load(Some(&user), std::slice::from_ref(&user))

@@ -283,7 +283,13 @@ async fn vendor_number_argument_overrides_profile_and_is_required() {
     .await
     .unwrap_err();
     assert!(err.message.contains("--vendor-number"), "{}", err.message);
-    assert!(err.message.contains("--profile test"), "{}", err.message);
+    assert!(
+        err.message
+            .contains("connect <CLIENT> --profile test --vendor-number"),
+        "{}",
+        err.message
+    );
+    assert!(!err.message.contains("auth login"), "{}", err.message);
 
     Mock::given(method("GET"))
         .and(path("/v1/salesReports"))

@@ -63,9 +63,9 @@ appstore-connect-mcp auth login --key-file ~/Downloads/AuthKey_ABC123DEFG.p8 \
 
 ## Где хранится ключ
 
-- Только в системном хранилище: Keychain в macOS, Secret Service в Linux (GNOME Keyring, KDE Wallet, KeePassXC). Сервис записи — `dev.filipov.appstore-connect-mcp`, учётная запись — имя профиля.
+- Только в системном хранилище: Keychain в macOS, Secret Service в Linux (GNOME Keyring, KDE Wallet, KeePassXC), Credential Manager в Windows. Сервис записи — `dev.filipov.appstore-connect-mcp`, учётная запись — имя профиля (в Windows — общие учётные данные `<профиль>.dev.filipov.appstore-connect-mcp`).
 - Ключ не читается из переменных окружения, `.env` и аргументов командной строки и не пишется в конфигурацию MCP-клиента. Файлового хранилища нет.
-- В `~/.config/appstore-connect-mcp/profiles.toml` — только несекретные настройки: Key ID, Issuer ID (или `individual = true`), vendor number, клиент и уровень доступа.
+- В `~/.config/appstore-connect-mcp/profiles.toml` — только несекретные настройки: Key ID, Issuer ID (или `individual = true`), vendor number, клиент и [настройки сервера](cli.md#настройки-профиля).
 - Ни одна команда не печатает ключ. Если ключ нужен другой программе (`xcrun altool`, `xcrun notarytool`, fastlane), используйте [`key exec`](cli.md#key-exec): он отдаёт ключ дочерней команде временным файлом и удаляет его после завершения.
 
 Подробнее — в [Безопасности](security.md#ключ-api-и-jwt).
@@ -85,13 +85,15 @@ appstore-connect-mcp connect claude-code --profile client   # профиль cli
 
 ## Vendor number для отчётов
 
-Отчёты продаж и финансов (`report_download` с `kind: sales` или `kind: finance`) запрашиваются по номеру поставщика (vendor number). Он указан в App Store Connect в разделе Payments and Financial Reports. Сохраните его в профиль:
+Отчёты продаж и финансов (`report_download` с `kind: sales` или `kind: finance`) запрашиваются по номеру поставщика (vendor number). Он указан в App Store Connect в разделе Payments and Financial Reports. Пошаговый мастер предлагает сохранить номер вместе с новым ключом. Если ключ уже сохранён, номер добавляет `connect`; укажите клиент, к которому подключён профиль:
 
 ```bash
-appstore-connect-mcp auth login --vendor-number 80000000
+appstore-connect-mcp connect claude-code --profile <профиль> --vendor-number 80000000
 ```
 
-(или `connect … --vendor-number 80000000`). Агент может передать номер и аргументом `vendor_number`; без номера инструмент возвращает ошибку с этой подсказкой.
+Если сохранённый ключ проходит проверку, он остаётся прежним и файл ключа не нужен. Номер сохраняется, даже если отказаться от изменения конфигурации клиента. Перезапустите клиент. Для других клиентов впишите `vendor_number = "80000000"` в раздел профиля в `profiles.toml`.
+
+`auth login --vendor-number` сохраняет номер только вместе с ключом: команде нужен файл `.p8`, и сохранённый ключ она заменит. Агент может передать номер и аргументом `vendor_number`; если номера нет, инструмент возвращает ошибку с подсказкой.
 
 ## Отзыв ключа
 

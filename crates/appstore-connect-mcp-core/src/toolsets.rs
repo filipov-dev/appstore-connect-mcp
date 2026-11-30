@@ -1,4 +1,4 @@
-//! Наборы инструментов (`--toolsets`).
+//! Наборы инструментов.
 //!
 //! Набор — несколько тегов спецификации под коротким английским slug из
 //! `appstore_connect_api::spec::toolsets()`. Набор выбирается точным совпадением slug; `all`
@@ -11,10 +11,10 @@
 
 use appstore_connect_api::spec::{find_toolset, operations, toolsets};
 
-/// Значение `--toolsets`, которое включает все наборы.
+/// Значение, которое включает все наборы.
 pub const ALL_TOOLSETS: &str = "all";
 
-/// Наборы, включённые без `--toolsets` и без настройки профиля.
+/// Наборы, включённые, когда ни один не выбран.
 pub const DEFAULT_TOOLSETS: &[&str] = &["apps", "versions-review", "builds", "testflight"];
 
 /// Набор инструментов: slug, описание и число операций в спецификации.

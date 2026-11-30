@@ -63,7 +63,7 @@ fn strings(args: &[&str]) -> Vec<String> {
     args.iter().map(|arg| (*arg).to_owned()).collect()
 }
 
-/// Аргументы `claude mcp add --scope <scope> <name> -- <exe> serve --profile <p> ...`.
+/// Аргументы `claude mcp add --scope <scope> <name> -- <exe> serve --profile <p>`.
 pub fn add_args(scope: Scope, spec: &ServerSpec) -> Vec<String> {
     let mut args = strings(&[
         "mcp",

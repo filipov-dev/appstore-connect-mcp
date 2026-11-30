@@ -434,9 +434,8 @@ fn vendor_number(ctx: &Context, args: &Value) -> Result<String, ToolError> {
                 return Err(ToolError::new(format!(
                     "no vendor number: sales and finance reports need the vendor number shown in \
                      App Store Connect > Payments and Financial Reports. Pass vendor_number, or ask \
-                     the user to save it in the profile: appstore-connect-mcp auth login --profile {} \
-                     --vendor-number <NUMBER>",
-                    profile_name(ctx)
+                     the user to save it in the profile: {}",
+                    save_vendor_number(ctx)
                 )));
             }
         },
@@ -447,6 +446,16 @@ fn vendor_number(ctx: &Context, args: &Value) -> Result<String, ToolError> {
         ));
     }
     Ok(value)
+}
+
+/// Как пользователь сохраняет номер продавца в профиле. `auth login --vendor-number` здесь не
+/// подходит: он заново записывает ключ и требует его файл.
+fn save_vendor_number(ctx: &Context) -> String {
+    format!(
+        "`appstore-connect-mcp connect <CLIENT> --profile {} --vendor-number <NUMBER>` (it keeps \
+         the stored key; restart the MCP client afterwards)",
+        profile_name(ctx)
+    )
 }
 
 fn profile_name(ctx: &Context) -> &str {
@@ -529,10 +538,9 @@ fn api_report_error(err: ApiError, plan: &ApiReportPlan, ctx: &Context) -> ToolE
         return ToolError::new(format!(
             "App Store Connect rejected the vendor number (HTTP {}: {apple}). Check the vendor \
              number in App Store Connect > Payments and Financial Reports and pass vendor_number, \
-             or save the right one in the profile: appstore-connect-mcp auth login --profile {} \
-             --vendor-number <NUMBER>.",
+             or ask the user to save the right one in the profile: {}.",
             http.status,
-            profile_name(ctx)
+            save_vendor_number(ctx)
         ));
     }
     match http.status {
@@ -560,10 +568,10 @@ fn api_report_error(err: ApiError, plan: &ApiReportPlan, ctx: &Context) -> ToolE
         403 => ToolError::new(format!(
             "App Store Connect denied access to {} reports (Apple: {apple}). The API key needs \
              the Sales and Reports or Finance role (or Admin), and the vendor number must belong \
-             to this account: check vendor_number or the vendor number of the profile \
-             (appstore-connect-mcp auth login --profile {} --vendor-number <NUMBER>).",
+             to this account: check vendor_number, or ask the user to save the right one in \
+             the profile: {}.",
             plan.kind,
-            profile_name(ctx)
+            save_vendor_number(ctx)
         )),
         _ => err.into(),
     }

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
-use super::{Existing, ServerSpec};
+use super::{Existing, ServerSpec, is_own_command};
 use crate::ui::Ui;
 
 /// Переменная окружения Codex с каталогом его конфигурации.
@@ -187,6 +187,39 @@ pub fn register(
     // Запись по исходному пути (а не через rename), чтобы не сломать symlink на dotfiles.
     fs::write(&path, updated).with_context(|| format!("failed to write {}", path.display()))?;
     Ok(true)
+}
+
+/// Исправляет свою запись: меняет только `command` и `args`, остальное в ней (`env`,
+/// `enabled`, таймауты) и в файле остаётся. Нет записи или она не наша — ошибка.
+pub fn repair(codex_home: &Path, spec: &ServerSpec) -> anyhow::Result<()> {
+    let path = config_path(codex_home);
+    let text =
+        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let mut doc: DocumentMut = text
+        .parse()
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    let entry = doc
+        .get_mut("mcp_servers")
+        .and_then(Item::as_table_like_mut)
+        .and_then(|servers| servers.get_mut(&spec.name))
+        .and_then(Item::as_table_like_mut)
+        .filter(|entry| {
+            entry
+                .get("command")
+                .and_then(Item::as_str)
+                .is_some_and(is_own_command)
+        })
+        .with_context(|| {
+            format!(
+                "{} has no appstore-connect-mcp entry `{}`",
+                path.display(),
+                spec.name
+            )
+        })?;
+    entry.insert("command", value(spec.command.as_str()));
+    entry.insert("args", value(spec.args.iter().collect::<Array>()));
+    // Запись по исходному пути, как в `register`.
+    fs::write(&path, doc.to_string()).with_context(|| format!("failed to write {}", path.display()))
 }
 
 /// Проверка, которую делаем до первого вопроса: Codex поддерживает только пользовательскую
@@ -381,6 +414,52 @@ model = "gpt-5-mini"
             assert!(text.contains(&format!("[mcp_servers.{name}]")), "{text}");
             assert!(text.contains("[profiles.fast]"), "{text}");
         }
+    }
+
+    #[test]
+    fn repair_changes_only_the_command_and_its_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(repair(dir.path(), &spec()).is_err());
+        let config = EXISTING.replace(
+            "args = [\"serve\", \"--profile\", \"default\"]",
+            "args = [\"serve\", \"--allow-write\"]",
+        );
+        fs::write(config_path(dir.path()), &config).unwrap();
+        repair(dir.path(), &spec()).unwrap();
+        let expected = config.replace(
+            "command = \"/opt/homebrew/bin/appstore-connect-mcp\"\nargs = [\"serve\", \"--allow-write\"]\n",
+            "command = \"/usr/local/bin/appstore-connect-mcp\"\nargs = [\"serve\", \"--profile\", \"default\"]\n",
+        );
+        assert_ne!(expected, config);
+        let written = fs::read_to_string(config_path(dir.path())).unwrap();
+        assert_eq!(written, expected);
+
+        // Чужая запись и запись, которой нет, не меняются.
+        for name in ["other_asc", "missing"] {
+            let target = ServerSpec {
+                name: name.into(),
+                ..spec()
+            };
+            let err = repair(dir.path(), &target).unwrap_err().to_string();
+            assert!(err.contains(name), "{err}");
+        }
+        let after = fs::read_to_string(config_path(dir.path())).unwrap();
+        assert_eq!(after, written);
+
+        // Запись одной строкой.
+        fs::write(
+            config_path(dir.path()),
+            "mcp_servers = { appstore-connect = { command = \"appstore-connect-mcp\", args = [], enabled = false } }\n",
+        )
+        .unwrap();
+        repair(dir.path(), &spec()).unwrap();
+        let doc: DocumentMut = fs::read_to_string(config_path(dir.path()))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let entry = &doc["mcp_servers"]["appstore-connect"];
+        assert_eq!(entry["args"].as_array().unwrap().len(), 3);
+        assert_eq!(entry["enabled"].as_bool(), Some(false));
     }
 
     #[test]

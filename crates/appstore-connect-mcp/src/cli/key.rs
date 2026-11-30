@@ -483,7 +483,6 @@ mod tests {
             signals: &mut ChannelSignals,
         ) -> anyhow::Result<Run> {
             let key = StoredKey {
-                settings: Default::default(),
                 key_id: key_id(),
                 issuer: self.issuer.clone(),
                 pem: PrivateKeyPem::parse(&self.pem).unwrap(),

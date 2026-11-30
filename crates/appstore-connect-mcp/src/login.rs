@@ -587,8 +587,8 @@ pub fn offer_vendor_number(ui: &mut dyn Ui, guide: &Guide, settings: &mut Profil
     step(ui, "Optional: sales and finance reports");
     ui.say(
         "Sales and finance reports are requested by vendor number. Skip this if you do not \
-         need them; you can add it later with `appstore-connect-mcp auth login --vendor-number \
-         <NUMBER>`.",
+         need them; you can add it later with `appstore-connect-mcp connect <CLIENT> \
+         --vendor-number <NUMBER>` (it keeps the stored key).",
     );
     if !ui
         .confirm("Set up the vendor number now?", false)

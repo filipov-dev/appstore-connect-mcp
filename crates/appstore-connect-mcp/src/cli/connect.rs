@@ -2,23 +2,23 @@
 //!
 //! Сценарий: ключ профиля (сохранённый рабочий ключ используется как есть; иначе —
 //! страница ключей App Store Connect с подсказкой, путь к `.p8`, Key ID, Issuer ID,
-//! проверка `GET /v1/apps?limit=1`, ключ в системное хранилище) → настройки в
-//! `profiles.toml` (права — только если заданы флаги; на macOS повышение прав одобряется
-//! Touch ID или паролем) → запись сервера в конфигурацию клиента после подтверждения, без
-//! флагов доступа → в конце, один раз, предложение удалить исходный файл ключа.
+//! проверка `GET /v1/apps?limit=1`, ключ в системное хранилище) → данные учётной записи в
+//! `profiles.toml` → запись сервера в конфигурацию клиента после подтверждения → в конце,
+//! один раз, предложение удалить исходный файл ключа.
+//!
+//! Настройки сервера (права, наборы, пределы) `connect` не меняет и одобрения не просит: у
+//! нового профиля они по умолчанию ([`ProfileSettings::new_profile`]), дальше их меняет
+//! только `ui`.
 //!
 //! Ключ не проходит через агента и не попадает ни в аргументы, ни в конфигурацию клиента:
-//! клиент получает только команду `appstore-connect-mcp serve --profile <профиль> ...`.
+//! клиент получает только команду `appstore-connect-mcp serve --profile <профиль>`.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use appstore_connect_api::ApiKey;
 use appstore_connect_api::auth::{AuthError, KeyStore, KeyringStore};
-use appstore_connect_api::spec::{find_toolset, toolsets};
 use clap::Args;
-use mcp_kit::approval::{self, ApprovalStore, Presence};
-use mcp_kit::{AccessLevel, ProfileAccess};
 
 use super::ProfileArg;
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
@@ -44,14 +44,13 @@ ID and the Issuer ID are, how to create a team key (the App Store Connect API ke
 in your browser), where to find the downloaded AuthKey_<KEYID>.p8 and the Issuer ID, and, \
 optionally, the vendor number for reports. The key is \
 checked with GET /v1/apps?limit=1 and stored only in the keychain. If the profile already has \
-a working key, it is reused: re-running connect only changes the settings and the client \
-registration. Pass --key-file to replace the stored key.
+a working key, it is reused: re-running connect only registers the server again. Pass \
+--key-file to replace the stored key.
 
-The client config gets only the command `appstore-connect-mcp serve --profile <profile> ...` \
-without access flags; never the key. The access is a setting of the profile: --allow-write and \
---allow-destructive change it (without them the profile keeps its access, read-only for a new \
-profile), and `appstore-connect-mcp ui` changes it later. On macOS, raising the access asks \
-for Touch ID or the macOS password; access that is not approved does not take effect.
+The client config gets only the command `appstore-connect-mcp serve --profile <profile>`; \
+never the key. A new profile is read-only, and the agent enables toolsets on demand. connect \
+does not change the settings of an existing profile: change the access, the toolsets and the \
+other settings in `appstore-connect-mcp ui`.
 
 One profile is one App Store Connect account. The server name in the client is \
 appstore-connect for the default profile and asc-<profile> for others, so that tool names \
@@ -97,23 +96,6 @@ pub struct ConnectArgs {
     /// Vendor number for sales and finance reports (Payments and Financial Reports).
     #[arg(long, value_name = "NUMBER")]
     pub vendor_number: Option<String>,
-    /// Set the access of the profile to write: tools that create or modify data in App Store
-    /// Connect.
-    #[arg(long)]
-    pub allow_write: bool,
-    /// Set the access of the profile to destructive: also tools with irreversible or
-    /// user-visible effects: deletions, submissions for review, releases, prices, users and
-    /// roles (implies --allow-write).
-    #[arg(long)]
-    pub allow_destructive: bool,
-    /// Comma-separated toolsets to enable (passed to `serve --toolsets`). Default: the
-    /// default set of `serve`.
-    #[arg(long, value_delimiter = ',', value_name = "TOOLSET,...")]
-    pub toolsets: Vec<String>,
-    /// Register the server without --dynamic-toolsets: all enabled tools are listed at
-    /// start instead of being loaded by the agent on demand.
-    #[arg(long)]
-    pub no_dynamic_toolsets: bool,
     /// Do not ask for confirmation before changing the client config.
     ///
     /// An entry with the same name that runs another server or another profile is never
@@ -151,10 +133,7 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
         ClientKind::ClaudeCode => PathBuf::new(),
     };
     let verifier = (!args.no_verify).then(ApiVerifier::new).transpose()?;
-    let approvals = approval::platform_store(EXE_STEM);
-    let presence = approval::platform_presence();
     let mut env = ConnectEnv {
-        approval: approvals.as_deref().zip(presence.as_deref()),
         store: &KeyringStore,
         repo: &ProfileRepo::open_default()?,
         verifier: verifier.as_ref(),
@@ -169,8 +148,6 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
 
 /// Зависимости `connect`; в тестах подменяются хранилищем в памяти и временными каталогами.
 pub struct ConnectEnv<'a, V> {
-    /// Одобрение прав (macOS); `None` — платформа без одобрения.
-    pub approval: Option<(&'a dyn ApprovalStore, &'a dyn Presence)>,
     pub store: &'a dyn KeyStore,
     pub repo: &'a ProfileRepo,
     /// Проверка ключа; `None` — `--no-verify`.
@@ -181,30 +158,6 @@ pub struct ConnectEnv<'a, V> {
     pub codex_home: PathBuf,
     /// Браузер и каталог загрузок для пошагового мастера (решается в `run`).
     pub guide: Guide,
-}
-
-/// Наборы инструментов из флага: без пустых и повторов. Пока генератор операций не
-/// заполнил таблицу наборов, проверяется только вид slug; потом — что набор существует.
-fn normalize_toolsets(values: &[String]) -> anyhow::Result<Vec<String>> {
-    let mut result: Vec<String> = Vec::new();
-    for value in values {
-        let slug = value.trim();
-        if slug.is_empty() || result.iter().any(|known| known == slug) {
-            continue;
-        }
-        let valid_chars = slug
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'));
-        if !valid_chars {
-            bail!("invalid toolset `{slug}`: use lowercase letters, digits, `_` and `-`");
-        }
-        if !toolsets().is_empty() && find_toolset(slug).is_none() {
-            let known: Vec<&str> = toolsets().iter().map(|toolset| toolset.slug).collect();
-            bail!("unknown toolset `{slug}`; available: {}", known.join(", "));
-        }
-        result.push(slug.to_owned());
-    }
-    Ok(result)
 }
 
 pub async fn connect<V: KeyVerifier>(
@@ -226,25 +179,15 @@ pub async fn connect<V: KeyVerifier>(
     if args.no_input && !args.yes {
         bail!("--no-input cannot ask for confirmation; add --yes to change the client config");
     }
-    let toolsets = normalize_toolsets(&args.toolsets)?;
     let name = args
         .name
         .clone()
         .unwrap_or_else(|| default_server_name(profile));
-    let requested_level = AccessLevel::requested_by_flags(args.allow_write, args.allow_destructive);
-    let dynamic_toolsets = !args.no_dynamic_toolsets;
-    let spec = ServerSpec::new(
-        &name,
-        &env.exe,
-        profile,
-        &ProfileSettings {
-            toolsets: toolsets.clone(),
-            dynamic_toolsets,
-            ..Default::default()
-        },
-    )?;
-    let approval = env.approval;
-    let mut settings = env.repo.get(profile)?.unwrap_or_default();
+    let spec = ServerSpec::new(&name, &env.exe, profile)?;
+    let mut settings = env
+        .repo
+        .get(profile)?
+        .unwrap_or_else(ProfileSettings::new_profile);
     match client {
         ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
         ClientKind::Codex => codex::ensure_scope(args.scope)?,
@@ -279,11 +222,6 @@ pub async fn connect<V: KeyVerifier>(
         offer_vendor_number(ui, &env.guide, &mut settings);
     }
     settings.client = Some(client.name().to_owned());
-    if let Some(level) = requested_level {
-        change_access(ui, approval, profile, &mut settings, level);
-    }
-    settings.toolsets = toolsets;
-    settings.dynamic_toolsets = dynamic_toolsets;
     env.repo.upsert(profile, settings)?;
     ui.say(&format!(
         "Profile `{profile}` saved to {}.",
@@ -309,41 +247,15 @@ pub async fn connect<V: KeyVerifier>(
             client.name()
         ));
     }
+    ui.say(&format!(
+        "Change the access and the other settings of the profile in `{EXE_STEM} ui`."
+    ));
 
     // Один раз за запуск и только для файла, прочитанного в этом запуске.
     if let Some(new_key) = new_key {
         offer_to_delete_key_file(ui, &new_key.file);
     }
     Ok(())
-}
-
-/// Меняет уровень доступа профиля (каталоги профиля остаются). На macOS повышение сначала
-/// одобряется владельцем; отказ не останавливает `connect`: профиль сохраняет прежние права.
-fn change_access(
-    ui: &mut dyn Ui,
-    approval: Option<(&dyn ApprovalStore, &dyn Presence)>,
-    profile: &str,
-    settings: &mut ProfileSettings,
-    level: AccessLevel,
-) {
-    let before = settings.access();
-    let access = ProfileAccess::new(level, before.allow_path.clone());
-    let what = format!("{EXE_STEM} profile \"{profile}\"");
-    match approval::save_access_with(approval, profile, &what, &access, |access| {
-        settings.set_access(access);
-        Ok(())
-    }) {
-        Ok(saved) if saved.prompted => ui.say(&format!(
-            "Access `{}` approved on this Mac.",
-            saved.access.summary()
-        )),
-        Ok(_) => {}
-        Err(err) => ui.say(&format!(
-            "The access was not changed: {err}. The profile keeps `{}` access; change it later \
-             with `appstore-connect-mcp ui` (profile `{profile}`).",
-            before.summary()
-        )),
-    }
 }
 
 /// Ключ профиля: рабочий сохранённый используется как есть, иначе принимается новый.
@@ -423,7 +335,7 @@ mod tests {
 
     use appstore_connect_api::PrivateKeyPem;
     use appstore_connect_api::auth::MemoryStore;
-    use mcp_kit::approval::testing::{FakePresence, MemoryStore as MemoryApprovals};
+    use mcp_kit::{AccessLevel, Limits, ProfileAccess, ProfileConfig};
 
     use super::*;
     use crate::browser::{BrowserDecision, SkipReason};
@@ -449,8 +361,6 @@ mod tests {
         browser: BrowserDecision,
         /// Каталог загрузок мастера; `None` — файл не ищется.
         downloads: Option<PathBuf>,
-        /// Одобрение прав, как на macOS; `None` — как на Linux и Windows.
-        approval: Option<(MemoryApprovals, FakePresence)>,
     }
 
     impl Fixture {
@@ -468,7 +378,6 @@ mod tests {
                 codex_home: dir.path().join("codex"),
                 browser: BrowserDecision::Skip(SkipReason::Flag),
                 downloads: None,
-                approval: None,
                 dir,
             }
         }
@@ -509,12 +418,7 @@ mod tests {
         }
 
         async fn connect(&mut self, args: &ConnectArgs) -> anyhow::Result<()> {
-            let approval = self
-                .approval
-                .as_ref()
-                .map(|(store, presence)| (store as &dyn ApprovalStore, presence as &dyn Presence));
             let mut env = ConnectEnv {
-                approval,
                 store: &self.store,
                 repo: &self.repo,
                 verifier: (!self.no_verify).then_some(&self.verifier),
@@ -552,10 +456,6 @@ mod tests {
             issuer_id: None,
             individual: false,
             vendor_number: None,
-            allow_write: false,
-            allow_destructive: false,
-            toolsets: Vec::new(),
-            no_dynamic_toolsets: false,
             yes: false,
             no_verify: false,
             no_browser: false,
@@ -582,8 +482,6 @@ mod tests {
         // Путь к ключу, Issuer ID, запись конфига — да, удалить файл — нет.
         fx.answers(&[&quoted, ISSUER, "y", "n"]);
         let mut args = args(ClientKind::Codex);
-        args.allow_write = true;
-        args.toolsets = vec!["apps".into(), " ".into(), "apps".into()];
         args.vendor_number = Some("80000002".into());
 
         fx.connect(&args).await.unwrap();
@@ -595,10 +493,8 @@ mod tests {
         assert_eq!(settings.issuer_id.as_deref(), Some(ISSUER));
         assert_eq!(settings.vendor_number.as_deref(), Some("80000002"));
         assert_eq!(settings.client.as_deref(), Some("codex"));
-        assert!(settings.allow_write);
-        assert!(!settings.allow_destructive);
-        assert_eq!(settings.toolsets, ["apps"]);
-        assert!(settings.dynamic_toolsets);
+        // Новый профиль: только чтение, наборы по запросу.
+        assert_eq!(settings.config(), ProfileSettings::new_profile().config());
 
         let config = fx.codex_config().unwrap();
         assert!(
@@ -606,14 +502,7 @@ mod tests {
             "{config}"
         );
         assert!(
-            config.contains(&toml_args(&[
-                "serve",
-                "--profile",
-                "default",
-                "--toolsets",
-                "apps",
-                "--dynamic-toolsets"
-            ])),
+            config.contains(&toml_args(&["serve", "--profile", "default"])),
             "{config}"
         );
         assert_eq!(
@@ -639,6 +528,7 @@ mod tests {
             "{output}"
         );
         assert!(output.contains("Key is valid"), "{output}");
+        assert!(output.contains("`appstore-connect-mcp ui`"), "{output}");
         // Ключ не выводится и не попадает ни в конфиг клиента, ни в профили.
         let secret_line = pem.lines().nth(1).unwrap();
         assert!(!output.contains(secret_line));
@@ -650,13 +540,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rerun_reuses_working_key_and_changes_only_settings() {
+    async fn rerun_reuses_working_key_and_keeps_the_settings() {
         let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE);
         let before = fx.store.get(DEFAULT_PROFILE).unwrap();
+        let config = ProfileConfig {
+            access: ProfileAccess::new(AccessLevel::Destructive, vec![fx.dir.path().into()]),
+            toolsets: vec!["apps".into()],
+            dynamic_toolsets: false,
+            tools_file: vec![fx.dir.path().join("tools.toml")],
+            limits: Limits {
+                timeout: Some(30),
+                max_response_bytes: Some(1000),
+                log_level: Some("info".into()),
+            },
+        };
+        let mut settings = fx.settings(DEFAULT_PROFILE);
+        settings.set_config(&config);
+        fx.repo.upsert(DEFAULT_PROFILE, settings).unwrap();
         fx.answers(&["y"]);
         let mut args = args(ClientKind::Codex);
-        args.allow_destructive = true;
-        args.no_dynamic_toolsets = true;
         fx.connect(&args).await.unwrap();
 
         // Ни пути к ключу, ни удаления файла: только запись конфига.
@@ -667,10 +569,7 @@ mod tests {
         assert!(text.contains("The stored key works"), "{text}");
         assert_eq!(fx.store.get(DEFAULT_PROFILE).unwrap(), before);
         let settings = fx.settings(DEFAULT_PROFILE);
-        assert!(settings.allow_write);
-        assert!(settings.allow_destructive);
-        assert!(!settings.dynamic_toolsets);
-        // Несвязанные настройки профиля сохраняются.
+        assert_eq!(settings.config(), config);
         assert_eq!(settings.vendor_number.as_deref(), Some("80000001"));
         assert!(fx.codex_config().unwrap().contains(&toml_args(&[
             "serve",
@@ -726,12 +625,7 @@ mod tests {
         let config = fx.codex_config().unwrap();
         assert!(config.contains("[mcp_servers.asc-work]"), "{config}");
         assert!(
-            config.contains(&toml_args(&[
-                "serve",
-                "--profile",
-                "work",
-                "--dynamic-toolsets"
-            ])),
+            config.contains(&toml_args(&["serve", "--profile", "work"])),
             "{config}"
         );
     }
@@ -783,78 +677,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn access_flags_change_the_profile_not_the_registration() {
-        let cases = [(false, false), (true, false), (false, true), (true, true)];
-        for (write, destructive) in cases {
-            let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE);
-            let mut args = args(ClientKind::Codex);
-            args.allow_write = write;
-            args.allow_destructive = destructive;
-            args.yes = true;
-            fx.connect(&args).await.unwrap();
-
-            let settings = fx.settings(DEFAULT_PROFILE);
-            assert_eq!(settings.allow_write, write || destructive);
-            assert_eq!(settings.allow_destructive, destructive);
-
-            let config = fx.codex_config().unwrap();
-            assert!(
-                config.contains(&toml_args(&[
+    async fn an_entry_with_removed_flags_is_replaced_without_questions() {
+        let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE);
+        let before = fx.settings(DEFAULT_PROFILE).config();
+        fs::create_dir_all(&fx.codex_home).unwrap();
+        fs::write(
+            codex::config_path(&fx.codex_home),
+            format!(
+                "[mcp_servers.appstore-connect]\ncommand = {TEST_EXE:?}\n{}\n",
+                toml_args(&[
                     "serve",
                     "--profile",
                     "default",
+                    "--allow-write",
+                    "--toolsets",
+                    "apps",
                     "--dynamic-toolsets"
-                ])),
-                "{config}"
-            );
-        }
-
-        // Без флагов права профиля не меняются.
-        let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE);
-        let mut settings = fx.settings(DEFAULT_PROFILE);
-        settings.allow_write = true;
-        fx.repo.upsert(DEFAULT_PROFILE, settings).unwrap();
+                ])
+            ),
+        )
+        .unwrap();
         let mut args = args(ClientKind::Codex);
         args.yes = true;
         fx.connect(&args).await.unwrap();
-        assert!(fx.settings(DEFAULT_PROFILE).allow_write);
-    }
-
-    #[tokio::test]
-    async fn raising_access_needs_approval_on_macos() {
-        let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE);
-        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(false)));
-        let mut args = args(ClientKind::Codex);
-        args.allow_destructive = true;
-        args.yes = true;
-        fx.connect(&args).await.unwrap();
-        // Отказ: права прежние, но профиль и регистрация сохранены.
-        let settings = fx.settings(DEFAULT_PROFILE);
-        assert!(!settings.allow_write && !settings.allow_destructive);
-        let text = fx.ui.text();
-        assert!(text.contains("The access was not changed"), "{text}");
+        assert!(fx.ui.questions.is_empty());
+        let config = fx.codex_config().unwrap();
         assert!(
-            text.contains("`appstore-connect-mcp ui` (profile `default`)"),
-            "{text}"
+            config.contains(&toml_args(&["serve", "--profile", "default"])),
+            "{config}"
         );
-        assert!(fx.codex_config().is_some());
-
-        fx.approval = Some((MemoryApprovals::default(), FakePresence::new(true)));
-        fx.ui = ScriptedUi::default();
-        fx.connect(&args).await.unwrap();
-        let settings = fx.settings(DEFAULT_PROFILE);
-        assert!(settings.allow_destructive);
-        let (approvals, presence) = fx.approval.as_ref().unwrap();
-        assert_eq!(presence.asked.get(), 1);
-        assert_eq!(
-            approvals.load(DEFAULT_PROFILE).unwrap().unwrap().level,
-            AccessLevel::Destructive
-        );
-        assert!(
-            fx.ui.text().contains("approved on this Mac"),
-            "{}",
-            fx.ui.text()
-        );
+        // Флаги прежней записи в профиль не переносятся.
+        assert_eq!(fx.settings(DEFAULT_PROFILE).config(), before);
     }
 
     #[tokio::test]
@@ -1009,12 +862,7 @@ mod tests {
                         name: "asc-team".into(),
                         profile: "work".into(),
                         command: TEST_EXE.into(),
-                        args: vec![
-                            "serve".into(),
-                            "--profile".into(),
-                            "work".into(),
-                            "--dynamic-toolsets".into()
-                        ],
+                        args: vec!["serve".into(), "--profile".into(), "work".into()],
                     }
                 )
             ]
@@ -1059,9 +907,6 @@ mod tests {
         let mut codex_project = args(ClientKind::Codex);
         codex_project.scope = Scope::Project;
         cases.push((codex_project, "--scope user"));
-        let mut toolset = args(ClientKind::Codex);
-        toolset.toolsets = vec!["Bad Set".into()];
-        cases.push((toolset, "invalid toolset"));
         let mut profile = args(ClientKind::Codex);
         profile.profile.profile = "--evil".into();
         cases.push((profile, "invalid profile name"));

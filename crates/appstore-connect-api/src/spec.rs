@@ -125,7 +125,7 @@ pub struct ParamDef {
 /// Набор инструментов: несколько тегов спецификации под одним slug.
 #[derive(Debug, Clone, Copy)]
 pub struct ToolsetDef {
-    /// Короткое английское имя для `--toolsets`, например `testflight`.
+    /// Короткое английское имя для выбора набора, например `testflight`.
     pub slug: &'static str,
     /// Описание набора.
     pub description: &'static str,

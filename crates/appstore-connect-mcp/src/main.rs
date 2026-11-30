@@ -13,6 +13,7 @@ mod verify;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use mcp_kit::removed::{self, Parsed};
 
 /// MCP server and CLI for the App Store Connect API.
 #[derive(Debug, Parser)]
@@ -27,7 +28,7 @@ enum Command {
     /// Manage the App Store Connect API keys of profiles (stored in the system keychain).
     #[command(subcommand)]
     Auth(cli::auth::AuthCommand),
-    /// Call a tool of the server from the console, with the access of the profile; without
+    /// Call a tool of the server from the console, with the settings of the profile; without
     /// a tool, list the tools.
     Call(cli::call::CallCommand),
     /// Register the server in an MCP client (Claude Code, Codex), storing the API key of the
@@ -36,15 +37,15 @@ enum Command {
     /// Use the stored API key with other tools without revealing it.
     #[command(subcommand)]
     Key(cli::key::KeyCommand),
-    /// Run the MCP server over stdio with the access of the profile (read-only by default).
+    /// Run the MCP server over stdio with the settings of the profile (read-only by default).
     Serve(cli::serve::ServeArgs),
     /// List the toolsets with the number of tools per access level.
     Toolsets(cli::toolsets::ToolsetsArgs),
     /// List and validate custom tools (tools.toml).
     #[command(subcommand)]
     Tools(cli::tools::ToolsCommand),
-    /// Interactive view of the profiles: settings, access and its approval, registrations
-    /// in MCP clients, what the key can see, and the tools.
+    /// Change the settings of the profiles: access and its approval, toolsets, limits; also
+    /// registrations in MCP clients, what the key can see, and the tools.
     Ui(cli::tui::UiArgs),
     /// Internal: evaluate one `jq` filter for `serve` (JSON on stdin and stdout).
     #[command(name = "jq-worker", hide = true)]
@@ -55,7 +56,13 @@ enum Command {
 async fn main() -> anyhow::Result<ExitCode> {
     // Таблица операций встроена в бинарник; ссылка на неё не даёт линковщику её выбросить.
     let _ = appstore_connect_mcp_core::appstore_connect_api::spec::operations().len();
-    match Cli::parse().command {
+    // Прежние регистрации запускают сервер с удалёнными флагами: для них — только подсказка,
+    // без профиля, ключа и логов. `jq-worker` разбирается здесь же, как обычная подкоманда.
+    let cli = match removed::parse::<Cli>(clients::EXE_STEM) {
+        Parsed::Cli(cli) => cli,
+        Parsed::Removed(removed) => return Ok(removed.report().await),
+    };
+    match cli.command {
         Command::Auth(command) => cli::auth::run(command).await.map(|()| ExitCode::SUCCESS),
         // Код завершения `call` — 1, если инструмент вернул ошибку.
         Command::Call(args) => cli::call::run(args).await,
@@ -179,10 +186,8 @@ mod tests {
             "--key-file",
             "AuthKey_TESTKEY123.p8",
             "--individual",
-            "--allow-destructive",
-            "--toolsets",
-            "apps,testflight",
-            "--no-dynamic-toolsets",
+            "--vendor-number",
+            "80000001",
             "--yes",
             "--no-browser",
         ])
@@ -192,8 +197,8 @@ mod tests {
         };
         assert_eq!(args.client, clients::ClientKind::Codex);
         assert_eq!(args.profile.profile, "work");
-        assert!(args.individual && args.allow_destructive && args.no_dynamic_toolsets);
-        assert_eq!(args.toolsets, ["apps", "testflight"]);
+        assert!(args.individual);
+        assert_eq!(args.vendor_number.as_deref(), Some("80000001"));
         assert!(args.yes && args.no_browser);
         assert_eq!(args.scope, clients::Scope::User);
 

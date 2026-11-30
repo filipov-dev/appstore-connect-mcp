@@ -4,7 +4,7 @@
 //! инструментов ([`ServerOptions::composite_tools`]) с учётом [`ServerOptions`]: инструменты
 //! выше `max_access` и вне включённых наборов не регистрируются, поэтому не видны в
 //! `tools/list` и не вызываются. Для незарегистрированных, но известных инструментов
-//! [`ToolRegistry::unavailable_reason`] объясняет, какой флаг их включает.
+//! [`ToolRegistry::unavailable_reason`] объясняет, как их включить.
 //!
 //! Без [`ServerOptions::local_files`] не регистрируются операции с двоичным ответом (их
 //! результат сохраняется в файл) и составные инструменты, работающие с файлами.
@@ -14,7 +14,7 @@
 //! операций с JSON-ответом и необязательный `flatten` у операций с `include`. Составные
 //! инструменты тоже получают `jq`.
 //!
-//! Кроме операций, всегда (независимо от `--toolsets`) регистрируются `api_search` (поиск по
+//! Кроме операций, всегда (независимо от выбранных наборов) регистрируются `api_search` (поиск по
 //! всем операциям, только чтение) и `api_request` (запрос к любому пути API в пределах уровня
 //! доступа сервера; аннотации — по максимальному уровню).
 //!
@@ -365,8 +365,8 @@ impl ToolRegistry {
                 ));
             }
             return Some(format!(
-                "tool `{name}` belongs to toolset `{toolset}`, which is not enabled; ask the user \
-                 to add it to --toolsets (enabled: {}){alternative}",
+                "tool `{name}` belongs to toolset `{toolset}`, which is not enabled (enabled: {}); \
+                 the user can change the toolsets in `appstore-connect-mcp ui`{alternative}",
                 self.toolsets.join(", ")
             ));
         }
@@ -617,8 +617,8 @@ pub fn access_name(access: AccessLevel) -> &'static str {
     }
 }
 
-/// Что пользователь делает, чтобы включить уровень `access`: права — настройка профиля
-/// (флаги регистрации их не расширяют), на macOS повышение ещё и одобряется Touch ID.
+/// Что пользователь делает, чтобы включить уровень `access`: права — настройка профиля,
+/// на macOS повышение ещё и одобряется Touch ID.
 /// Фраза продолжает «Ask the user to …».
 pub fn access_hint(access: AccessLevel) -> String {
     match access {
@@ -801,7 +801,7 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_reasons_name_the_flag() {
+    fn unavailable_reasons_say_what_to_do() {
         let read = ToolRegistry::new(&options(AccessLevel::Read, all())).unwrap();
         let write_op = operations()
             .iter()
@@ -822,7 +822,7 @@ mod tests {
             ToolRegistry::new(&options(AccessLevel::Read, Some(&["analytics-reports"]))).unwrap();
         let reason = analytics.unavailable_reason("get_app").unwrap();
         assert!(reason.contains("toolset `apps`"), "{reason}");
-        assert!(reason.contains("--toolsets"), "{reason}");
+        assert!(reason.contains("`appstore-connect-mcp ui`"), "{reason}");
         assert!(
             reason.contains("api_request") && reason.contains("GET /v1/apps/{id}"),
             "{reason}"

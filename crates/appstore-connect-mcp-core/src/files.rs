@@ -9,11 +9,11 @@
 //! - рабочий каталог процесса сервера (stdio-клиенты запускают сервер в каталоге проекта),
 //!   если это не корень файловой системы и не домашний каталог — они слишком широкие;
 //! - системный временный каталог;
-//! - каталоги из `--allow-path`.
+//! - каталоги `allow_path` профиля.
 //!
 //! Временный каталог разрешён, чтобы работали подготовленные там файлы и скачивание во
-//! временные файлы; он общий для всех программ пользователя, поэтому это отмечено в `--help`
-//! и документации.
+//! временные файлы; он общий для всех программ пользователя, поэтому это отмечено в
+//! документации.
 //!
 //! Корни и пути канонизируются (`canonicalize`), поэтому выход через `..` и символические
 //! ссылки обнаруживается: проверяется реальный путь, а не то, как он записан.
@@ -68,7 +68,7 @@ pub const LOCAL_FILES_DISABLED: &str =
 impl FilePolicy {
     /// Политика с корнями по умолчанию (рабочий каталог и временный каталог) и `extra`.
     ///
-    /// Каталоги из `extra` должны существовать: опечатка в `--allow-path` — ошибка запуска.
+    /// Каталоги из `extra` должны существовать: опечатка в `allow_path` — ошибка запуска.
     /// Недоступные корни по умолчанию пропускаются с предупреждением в лог.
     pub fn with_defaults(extra: &[PathBuf]) -> Result<Self, FilePolicyError> {
         let cwd = std::env::current_dir().ok();
@@ -269,8 +269,8 @@ impl FilePolicy {
             return Ok(());
         }
         Err(FilePolicyError(format!(
-            "`{original}` is outside the allowed directories ({}); the user can allow more with \
-             `--allow-path <dir>`",
+            "`{original}` is outside the allowed directories ({}); the user can allow more \
+             directories in `appstore-connect-mcp ui`",
             self.describe_roots()
         )))
     }
@@ -390,7 +390,7 @@ mod tests {
         let escaped = f.root.join("../outside/secret.txt");
         let err = f.policy.check_read(&s(&escaped)).unwrap_err();
         assert!(err.0.contains("outside the allowed directories"), "{err}");
-        assert!(err.0.contains("--allow-path"), "{err}");
+        assert!(err.0.contains("`appstore-connect-mcp ui`"), "{err}");
         let err = f.policy.check_read("../outside/secret.txt").unwrap_err();
         assert!(err.0.contains("outside the allowed directories"), "{err}");
         assert!(

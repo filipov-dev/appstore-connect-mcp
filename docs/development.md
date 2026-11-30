@@ -6,7 +6,7 @@
 | --- | --- |
 | `crates/appstore-connect-api` | Снимок OpenAPI-спецификации Apple и файл-дополнение (`spec/`), генератор таблицы операций (`build.rs`, `build/`), исполнитель запросов (`executor`), клиент временных адресов API (`external`), выпуск JWT (`jwt`), ключи (`key`), хранилище ключей (`auth`), проверка путей (`path`). |
 | `crates/appstore-connect-mcp-core` | MCP-инструменты: реестр, уровни доступа, наборы и динамические наборы, `api_search`, `api_request`, `jq`, `flatten`, вырезание секретов, политика локальных файлов, пользовательские инструменты, составные инструменты (`src/composite/`), промпты. Не зависит от транспорта. |
-| `crates/appstore-connect-mcp` | Бинарник: CLI (`auth`, `connect`, `key exec`, `serve`, `toolsets`, `tools`), регистрация в клиентах (`src/clients/`) и stdio-транспорт. |
+| `crates/appstore-connect-mcp` | Бинарник: CLI (`auth`, `connect`, `key exec`, `serve`, `call`, `ui`, `toolsets`, `tools`), профили (`src/profiles.rs`), регистрация в клиентах (`src/clients/`) и stdio-транспорт. |
 
 ## Сборка и проверки
 
@@ -77,19 +77,12 @@ python3 crates/appstore-connect-api/spec/spec_drift.py
 Релизные Linux-бинарники статические (musl): без `PT_INTERP` и `DT_NEEDED`, без зависимости от glibc, `libdbus` и OpenSSL. Secret Service работает через `zbus` на чистом Rust.
 
 ```bash
-scripts/release/musl-build.sh x86_64 out/     # или aarch64
+rustup target add x86_64-unknown-linux-musl     # или aarch64-unknown-linux-musl
+cargo install --locked cargo-zigbuild
+cargo zigbuild --release --locked --target x86_64-unknown-linux-musl -p appstore-connect-mcp
 ```
 
-Скрипт запускается на Linux (например, в контейнере `rust:<версия>-bookworm`): ставит тулчейн и target через `rustup`, Zig и `cargo-zigbuild`; Zig служит C-компилятором и линкером, поэтому любую из двух архитектур можно собрать на любом Linux-хосте. Нужен `readelf` (binutils). После сборки он проверяет архитектуру ELF и отсутствие динамических зависимостей и кладёт бинарник в `out/appstore-connect-mcp`.
-
-Проверка бинарника в «голом» образе (Alpine, Debian slim):
-
-```bash
-scripts/ci/musl-smoke.sh out/appstore-connect-mcp                         # без Secret Service: запуск, справка, понятные ошибки без паники
-SMOKE_KEY_FILE=test-key.p8 scripts/ci/musl-smoke.sh out/appstore-connect-mcp --with-secret-service
-```
-
-С `--with-secret-service` скрипт (под root, через `apk` или `apt-get`) ставит D-Bus, gnome-keyring и libsecret, поднимает сессионную шину с разблокированным хранилищем и проверяет настоящий путь ключа: `auth login --no-verify`, `auth status`, MCP `initialize` и `tools/list` через stdio, `auth logout`. Тестовый ключ — сгенерированный EC P-256 в PKCS#8 PEM (например, `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out test-key.p8`), Key ID и Issuer ID фиктивные; к App Store Connect API скрипт не обращается.
+Нужен [Zig](https://ziglang.org/): он служит C-компилятором и линкером, поэтому на одном хосте можно собрать обе архитектуры. Проверьте результат через `readelf -l` и `readelf -d` (binutils): сегмента `INTERP` и записей `NEEDED` быть не должно. Запустите бинарник и в минимальном образе, например Alpine.
 
 Скрипты оболочки проверяются `bash -n` (или `sh -n` для POSIX) и `shellcheck`.
 
@@ -103,8 +96,6 @@ cargo build --release --locked --target x86_64-pc-windows-msvc -p appstore-conne
 cargo clippy --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
 cargo test --locked --target x86_64-pc-windows-msvc
 ```
-
-Те же шаги на раннере — `scripts/ci/windows-build.ps1` (без флагов — релизная сборка, `-Check` — clippy и тесты), проверка бинарника — `scripts/ci/windows-smoke.ps1 <exe>` (запуск, ключ в Credential Manager, MCP `initialize` и `tools/list`), упаковка и загрузка в релиз — `scripts/release/windows-package.ps1` и `scripts/release/windows-upload.ps1`.
 
 Ветки кода для Windows (`cfg(windows)` и `cfg(not(unix))`: временный файл `key exec`, сигналы, запуск `claude.cmd`, пути `\\?\`) компилируются только там. С macOS и Linux `cargo check --target x86_64-pc-windows-msvc` без Windows SDK не проходит: C-код `aws-lc-sys` требует заголовков Windows. Clippy можно прогнать для `x86_64-pc-windows-gnu`, взяв Zig как C-компилятор (обёртка убирает флаг `--target=…`, который cc передаёт в формате Rust):
 
@@ -120,4 +111,4 @@ CC_x86_64_pc_windows_gnu=/tmp/zcc AR_x86_64_pc_windows_gnu="zig ar" \
   cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 ```
 
-Тесты так не запускаются; их запускает `windows-build.ps1 -Check` на Windows.
+Тесты так не запускаются: для них нужна Windows.

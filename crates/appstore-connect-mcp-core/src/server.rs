@@ -202,7 +202,7 @@ impl AppStoreServer {
     pub async fn call(&self, name: &str, args: JsonObject) -> Result<CallToolResult, ErrorData> {
         let registry = self.registry();
         let Some(tool) = registry.get(name) else {
-            // Известный, но выключенный инструмент: агенту объясняем, какой флаг нужен.
+            // Известный, но выключенный инструмент: агенту объясняем, как его включить.
             return match registry.unavailable_reason(name) {
                 Some(reason) => Ok(failure(&ToolError::new(reason))),
                 None => Err(ErrorData::invalid_params(
@@ -824,9 +824,9 @@ pub fn server_instructions(
             "- Local files: file arguments (`save_to` for downloads, and the files of upload \
              tools) take a path (absolute, or relative to the server's working directory) \
              inside the allowed directories: {roots}. Other paths and symbolic links leading \
-             outside are rejected; the user can allow more with --allow-path. Downloads never \
-             overwrite existing files. Binary responses (sales and finance reports) need \
-             `save_to`.\n",
+             outside are rejected; the user can allow more directories in \
+             `appstore-connect-mcp ui`. Downloads never overwrite existing files. Binary \
+             responses (sales and finance reports) need `save_to`.\n",
             roots = files.describe_roots(),
         )
     };
@@ -845,7 +845,7 @@ pub fn server_instructions(
     } else {
         format!(
             "Enabled toolsets: {enabled_list}; tools of other toolsets (and above the access \
-             level) are not registered, and calling them explains which flag enables them."
+             level) are not registered, and calling them explains what to do."
         )
     };
     let dynamic = if registry.is_dynamic() {
@@ -891,7 +891,7 @@ pub fn server_instructions(
          `note` that says what and why.\n\
          - Finding operations: `api_search` searches all App Store Connect API operations by \
          words in English or Russian (tool names, summaries, paths), including tools not \
-         enabled here and operations without a tool, and tells which flag or toolset enables \
+         enabled here and operations without a tool, and tells what is needed to call \
          them; with `tool_name` it shows the full schema of one tool. Use it when no listed \
          tool fits. `api_request` calls any API path (`/v1/...`, or a `links.next` URL) within \
          the server's access level; toolsets do not limit it. Prefer the dedicated tool when it \

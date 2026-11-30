@@ -171,7 +171,7 @@ pub fn api_search_tool() -> Tool {
         "Search all App Store Connect API operations by words in English or Russian (tool \
          names, summaries, paths, toolsets), including tools that are not enabled on this \
          server and operations without a tool. Each result says whether it can be called here \
-         and, if not, why and which flag, toolset or `api_request` call to use. Pass \
+         and, if not, why and what to do: the access level, toolset or `api_request` call to use. Pass \
          `tool_name` to get the full description and argument schema of one tool. Does not call \
          the API.",
         Arc::new(schema),
@@ -683,7 +683,8 @@ mod tests {
             .unwrap();
         let status = entry["status"].as_str().unwrap();
         assert!(
-            status.contains("toolset `analytics-reports`") && status.contains("--toolsets"),
+            status.contains("toolset `analytics-reports`")
+                && status.contains("appstore-connect-mcp ui"),
             "{status}"
         );
 

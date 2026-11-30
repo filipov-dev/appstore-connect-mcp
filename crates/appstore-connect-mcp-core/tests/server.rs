@@ -208,7 +208,7 @@ async fn errors_are_tool_results() {
     assert_eq!(result.is_error, Some(true));
     assert!(text(&result).contains("dotted names"), "{}", text(&result));
 
-    // Инструмент выше уровня доступа объясняет, какой флаг нужен.
+    // Инструмент выше уровня доступа объясняет, что делать.
     let registry = appstore_connect_mcp_core::ToolRegistry::new(&options()).unwrap();
     assert!(registry.iter().all(|t| t.access == AccessLevel::Read));
     let write = appstore_connect_api::spec::operations()

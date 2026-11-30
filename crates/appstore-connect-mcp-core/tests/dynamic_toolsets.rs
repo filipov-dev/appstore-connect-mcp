@@ -201,7 +201,7 @@ async fn write_tools_appear_only_with_write_access() {
 }
 
 #[tokio::test]
-async fn toolsets_from_flags_are_enabled_at_start() {
+async fn selected_toolsets_are_enabled_at_start() {
     let api = MockServer::start().await;
     let server = server(
         &api.uri(),

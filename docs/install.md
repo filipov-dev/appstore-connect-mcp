@@ -73,7 +73,7 @@ brew update && brew upgrade filipov-dev/tap/appstore-connect-mcp
 brew uninstall filipov-dev/tap/appstore-connect-mcp
 ```
 
-`connect` записывает в конфигурацию клиента путь, по которому был запущен бинарник, не раскрывая символических ссылок. Если запускать его как `appstore-connect-mcp` из `PATH` Homebrew, в записи окажется ссылка `…/bin/appstore-connect-mcp`, которая переживает `brew upgrade`. Если в записи клиента путь внутри `Cellar` (с номером версии), после обновления повторите `connect`.
+На macOS `connect` записывает в конфигурацию клиента путь, по которому был запущен бинарник, не раскрывая символических ссылок. Если запускать его как `appstore-connect-mcp` из `PATH` Homebrew, в записи окажется ссылка `…/bin/appstore-connect-mcp`, и после `brew upgrade` клиенты запускают новую версию без повторного подключения. В Linux система сообщает программе путь внутри `Cellar` с номером версии, и после обновления он перестаёт работать: повторите `connect` (или нажмите `f` на вкладке Clients в `appstore-connect-mcp ui`) либо один раз впишите в конфигурацию клиента путь, который печатает `command -v appstore-connect-mcp`.
 
 ## Готовый архив
 
@@ -113,7 +113,7 @@ codesign -dv --verbose=2 /usr/local/bin/appstore-connect-mcp
 Скачайте архив и `SHA256SUMS` в один каталог и выполните в PowerShell из него (тег замените на нужный):
 
 ```powershell
-$tag = 'v0.3.1'
+$tag = 'v0.4.0'
 $zip = "appstore-connect-mcp-$tag-windows-x86_64.zip"
 
 # Контрольная сумма: значение должно совпасть со строкой windows-x86_64 в SHA256SUMS
@@ -176,8 +176,7 @@ appstore-connect-mcp toolsets          # наборы инструментов; 
 После сохранения ключа:
 
 ```bash
-appstore-connect-mcp auth status       # ключ в хранилище и проверочный запрос к API
-appstore-connect-mcp serve --status    # с какими настройками запустится сервер
+appstore-connect-mcp auth status       # ключ, проверочный запрос к API и настройки, с которыми запустится сервер
 ```
 
 ## Первое подключение
@@ -187,7 +186,7 @@ appstore-connect-mcp serve --status    # с какими настройками 
 ## Удаление
 
 1. Отключите сервер в клиентах: `claude mcp remove --scope user appstore-connect` (или `asc-<профиль>`), таблица `[mcp_servers.appstore-connect]` в `~/.codex/config.toml` или запись в конфигурации другого клиента.
-2. Удалите ключи и настройки профилей: `appstore-connect-mcp auth logout --profile <профиль> --forget` для каждого профиля.
+2. Удалите ключи, настройки профилей и одобрения прав: `appstore-connect-mcp auth logout --profile <профиль> --forget` для каждого профиля.
 3. Если `certificate_create` сохранял приватные ключи сертификатов и пароли `.p12`, они лежат в системном хранилище под сервисом `dev.filipov.appstore-connect-mcp.secrets`: удалите их сами (в macOS — в Keychain Access, в Linux — в менеджере связки ключей, например Seahorse, в Windows — в «Диспетчере учётных данных», раздел «Учётные данные Windows»), предварительно убедившись, что ключи сертификатов больше не нужны.
 4. Отзовите ключи API, которые больше не нужны, в App Store Connect ([Отзыв ключа](api-key.md#отзыв-ключа)).
 5. Удалите бинарник (`brew uninstall filipov-dev/tap/appstore-connect-mcp` или файл из `PATH`) и, если осталась, папку `~/.config/appstore-connect-mcp` (в Windows — `%APPDATA%\appstore-connect-mcp`).

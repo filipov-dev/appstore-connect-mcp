@@ -23,6 +23,10 @@ BIN_NAME="appstore-connect-mcp"
 # release first. Filled in by the release pipeline; keep the markers.
 # @@RELEASES_BEGIN@@
 RELEASES='
+v0.4.1 appstore-connect-mcp-v0.4.1-macos-universal.tar.gz d31524d7b81365dcde1d20eb97bfe561bf435a1489b726ad9ac8044af19a1ca7 https://github.com/filipov-dev/appstore-connect-mcp/releases/download/v0.4.1/appstore-connect-mcp-v0.4.1-macos-universal.tar.gz
+v0.4.1 appstore-connect-mcp-v0.4.1-linux-x86_64.tar.gz 053be21af9ea91fc725e93ec1fd0d2c99e34a16e047574b5cdc9d213bba1f3e3 https://github.com/filipov-dev/appstore-connect-mcp/releases/download/v0.4.1/appstore-connect-mcp-v0.4.1-linux-x86_64.tar.gz
+v0.4.1 appstore-connect-mcp-v0.4.1-linux-aarch64.tar.gz cdab3b6f6ac0e19df3b1e4f1185fe575654a961d08a57d03ab3e24393a52998f https://github.com/filipov-dev/appstore-connect-mcp/releases/download/v0.4.1/appstore-connect-mcp-v0.4.1-linux-aarch64.tar.gz
+v0.4.1 SHA256SUMS - https://github.com/filipov-dev/appstore-connect-mcp/releases/download/v0.4.1/SHA256SUMS
 v0.4.0 appstore-connect-mcp-v0.4.0-macos-universal.tar.gz d29c11efa660be9c090d94fd853d83cb613de53adb3b3fb8a62d5fa31f30c997 https://github.com/filipov-dev/appstore-connect-mcp/releases/download/v0.4.0/appstore-connect-mcp-v0.4.0-macos-universal.tar.gz
 v0.4.0 appstore-connect-mcp-v0.4.0-linux-x86_64.tar.gz 119ecf6fbbfe84128529b1b6eeef7dcb68e9da8347f99b5c72f3c6c1ffb699e3 https://github.com/filipov-dev/appstore-connect-mcp/releases/download/v0.4.0/appstore-connect-mcp-v0.4.0-linux-x86_64.tar.gz
 v0.4.0 appstore-connect-mcp-v0.4.0-linux-aarch64.tar.gz 9f2791cefb93d1f2ffe7ab8389ca2777c52c97f4286f2bde29769517566cb165 https://github.com/filipov-dev/appstore-connect-mcp/releases/download/v0.4.0/appstore-connect-mcp-v0.4.0-linux-aarch64.tar.gz

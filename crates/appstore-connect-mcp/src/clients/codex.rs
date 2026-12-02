@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
-use toml_edit::{Array, DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
 
 use super::{Existing, ServerSpec, is_own_command};
 use crate::ui::Ui;
@@ -43,9 +43,10 @@ pub struct PreviousEntry {
     pub existing: Existing,
 }
 
-/// Записывает `command` и `args` сервера в документ. Остальные записи не меняются; если
-/// `[mcp_servers.<имя>]` уже есть, таблица очищается и заполняется заново на том же месте
-/// (с теми же комментариями над заголовком).
+/// Записывает `command` и `args` сервера в документ. Остальные записи не меняются. Если
+/// запись `<имя>` уже есть, она остаётся на своём месте (с комментариями над заголовком): у
+/// записи нашего бинарника, в том числе с другим профилем, прочие поля (`env`, таймауты,
+/// `enabled`) сохраняются, чужая заменяется целиком.
 pub fn apply_entry(
     doc: &mut DocumentMut,
     spec: &ServerSpec,
@@ -61,57 +62,73 @@ pub fn apply_entry(
         .as_table_mut()
         .context("`mcp_servers` in the Codex config is not a table; edit it manually")?;
 
-    let mut args = Array::new();
-    for arg in &spec.args {
-        args.push(arg.as_str());
-    }
-
-    let previous = match servers.get_mut(&spec.name) {
-        Some(Item::Table(table)) => {
-            let old_args: Vec<String> = table
-                .get("args")
-                .and_then(Item::as_array)
-                .map(|array| {
-                    array
-                        .iter()
-                        .filter_map(|arg| arg.as_str().map(str::to_owned))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let previous = PreviousEntry {
-                keys: table.iter().map(|(key, _)| key.to_owned()).collect(),
-                existing: Existing::classify(
-                    table.get("command").and_then(Item::as_str),
-                    old_args.iter().map(String::as_str),
-                    &spec.profile,
-                ),
-            };
-            table.clear();
-            table.insert("command", value(spec.command.as_str()));
-            table.insert("args", value(args));
-            Some(previous)
-        }
-        Some(other) => {
-            let previous = PreviousEntry {
-                keys: vec![format!("<{}>", other.type_name())],
-                existing: Existing::Foreign,
-            };
-            *other = Item::Table(new_entry(spec, args));
-            Some(previous)
+    let Some(item) = servers.get_mut(&spec.name) else {
+        servers.insert(&spec.name, new_entry(spec));
+        return Ok(None);
+    };
+    let previous = match item.as_table_like_mut() {
+        Some(entry) => {
+            let args = entry.get("args").and_then(Item::as_array);
+            let existing = Existing::classify(
+                entry.get("command").and_then(Item::as_str),
+                args.into_iter().flatten().filter_map(Value::as_str),
+                &spec.profile,
+            );
+            let keys = entry.iter().map(|(key, _)| key.to_owned()).collect();
+            if existing == Existing::Foreign {
+                entry.clear();
+            }
+            set_command(entry, spec);
+            PreviousEntry { keys, existing }
         }
         None => {
-            servers.insert(&spec.name, Item::Table(new_entry(spec, args)));
-            None
+            let keys = vec![format!("<{}>", item.type_name())];
+            *item = new_entry(spec);
+            PreviousEntry {
+                keys,
+                existing: Existing::Foreign,
+            }
         }
     };
-    Ok(previous)
+    Ok(Some(previous))
 }
 
-fn new_entry(spec: &ServerSpec, args: Array) -> Table {
+fn new_entry(spec: &ServerSpec) -> Item {
     let mut table = Table::new();
-    table.insert("command", value(spec.command.as_str()));
-    table.insert("args", value(args));
-    table
+    set_command(&mut table, spec);
+    Item::Table(table)
+}
+
+/// Меняет в записи только `command` и `args`. Одинаковые значения не переписываются: у них
+/// остаётся своё форматирование.
+fn set_command(entry: &mut dyn TableLike, spec: &ServerSpec) {
+    if entry.get("command").and_then(Item::as_str) != Some(spec.command.as_str()) {
+        set_value(entry, "command", spec.command.as_str().into());
+    }
+    let same_args = entry
+        .get("args")
+        .and_then(Item::as_array)
+        .is_some_and(|args| {
+            args.iter()
+                .map(Value::as_str)
+                .eq(spec.args.iter().map(|arg| Some(arg.as_str())))
+        });
+    if !same_args {
+        set_value(entry, "args", Array::from_iter(&spec.args).into());
+    }
+}
+
+/// Меняет значение поля, сохраняя комментарий в его строке.
+fn set_value(entry: &mut dyn TableLike, key: &str, mut new: Value) {
+    match entry.get_mut(key).and_then(Item::as_value_mut) {
+        Some(old) => {
+            *new.decor_mut() = old.decor().clone();
+            *old = new;
+        }
+        None => {
+            entry.insert(key, Item::Value(new));
+        }
+    }
 }
 
 /// Запись сервера в виде TOML для показа пользователю.
@@ -123,8 +140,8 @@ pub fn render_entry(spec: &ServerSpec) -> anyhow::Result<String> {
 
 /// Регистрирует сервер в Codex. Возвращает `false`, если пользователь отказался.
 ///
-/// Чужая запись с тем же именем или запись другого профиля заменяется только после явного
-/// ответа в терминале: `yes` её не перезаписывает.
+/// Чужая запись с тем же именем или запись другого профиля меняется только после явного
+/// ответа в терминале: `yes` её не трогает.
 pub fn register(
     ui: &mut dyn Ui,
     codex_home: &Path,
@@ -149,26 +166,34 @@ pub fn register(
         render_entry(spec)?.trim_end()
     );
     if let Some(previous) = &previous {
-        message.push_str(&format!(
-            "\n\nIt replaces the existing `{name}` entry ({}; keys: {}).",
-            previous.existing.describe(),
-            previous.keys.join(", ")
-        ));
+        let (existing, keys) = (previous.existing.describe(), previous.keys.join(", "));
+        message.push_str(&if previous.existing == Existing::Foreign {
+            format!("\n\nIt replaces the existing `{name}` entry ({existing}; keys: {keys}).")
+        } else {
+            format!(
+                "\n\nIt updates `command` and `args` of the existing `{name}` entry \
+                 ({existing}; keys: {keys}) and keeps the rest."
+            )
+        });
     }
     ui.say(&message);
-    let replaces_other = previous
-        .as_ref()
-        .is_some_and(|previous| previous.existing != Existing::SameProfile);
-    if replaces_other {
+    let other = previous
+        .map(|previous| previous.existing)
+        .filter(|existing| *existing != Existing::SameProfile);
+    if let Some(other) = other {
         ui.say("To keep that entry, re-run connect with another --name.");
         if yes {
             bail!(
-                "Codex config already has MCP server `{name}` that is not this profile's; it \
-                 was not changed. Choose another name with --name, or re-run without --yes to \
-                 replace it"
+                "Codex config already has MCP server `{name}` ({}); it was not changed. Choose \
+                 another name with --name, or re-run without --yes to change it",
+                other.describe()
             );
         }
-        if !ui.confirm(&format!("Replace the other server `{name}`?"), false)? {
+        let question = match other {
+            Existing::Foreign => format!("Replace the other server `{name}`?"),
+            _ => format!("Change `{name}` to profile `{}`?", spec.profile),
+        };
+        if !ui.confirm(&question, false)? {
             return Ok(false);
         }
     } else if !yes && !ui.confirm("Write the Codex config?", false)? {
@@ -216,8 +241,7 @@ pub fn repair(codex_home: &Path, spec: &ServerSpec) -> anyhow::Result<()> {
                 spec.name
             )
         })?;
-    entry.insert("command", value(spec.command.as_str()));
-    entry.insert("args", value(spec.args.iter().collect::<Array>()));
+    set_command(entry, spec);
     // Запись по исходному пути, как в `register`.
     fs::write(&path, doc.to_string()).with_context(|| format!("failed to write {}", path.display()))
 }
@@ -316,17 +340,58 @@ model = "gpt-5-mini"
     }
 
     #[test]
-    fn replaces_entry_and_preserves_everything_else() {
+    fn own_entry_gets_the_command_and_keeps_everything_else() {
         let mut doc: DocumentMut = EXISTING.parse().unwrap();
         let previous = apply_entry(&mut doc, &spec()).unwrap().unwrap();
         assert_eq!(previous.keys, ["command", "args", "env"]);
         assert_eq!(previous.existing, Existing::SameProfile);
         let expected = EXISTING.replace(
-            "command = \"/opt/homebrew/bin/appstore-connect-mcp\"\nargs = [\"serve\", \"--profile\", \"default\"]\nenv = { SOME = \"old-value\" }\n",
+            "command = \"/opt/homebrew/bin/appstore-connect-mcp\"\nargs = [\"serve\", \"--profile\", \"default\"]\n",
             "command = \"/usr/local/bin/appstore-connect-mcp\"\nargs = [\"serve\", \"--profile\", \"default\"]\n",
         );
         assert_ne!(expected, EXISTING);
         assert_eq!(doc.to_string(), expected);
+    }
+
+    #[test]
+    fn only_foreign_entries_are_replaced_completely() {
+        // Свои записи: с другим профилем и флагами, с переменными в отдельной таблице и в
+        // одну строку.
+        for own in [
+            "[mcp_servers.appstore-connect]\n\
+             command = \"/old/appstore-connect-mcp\" # ours\n\
+             args = [\"serve\", \"--profile\", \"work\", \"--allow-write\"]\n\
+             startup_timeout_sec = 30\nenabled = false\n\n\
+             [mcp_servers.appstore-connect.env]\nSOME = \"kept\"\n",
+            "[mcp_servers]\nappstore-connect = { command = \"appstore-connect-mcp\", args = \
+             [\"serve\"], startup_timeout_sec = 30, enabled = false, env = { SOME = \"kept\" } }\n",
+        ] {
+            let mut doc: DocumentMut = own.parse().unwrap();
+            let previous = apply_entry(&mut doc, &spec()).unwrap().unwrap();
+            assert_ne!(previous.existing, Existing::Foreign, "{own}");
+            let text = doc.to_string();
+            assert_eq!(text.contains("# ours"), own.contains("# ours"), "{text}");
+            assert!(!text.contains("--allow-write"), "{text}");
+            let doc: DocumentMut = text.parse().unwrap();
+            let entry = &doc["mcp_servers"]["appstore-connect"];
+            assert_eq!(entry["command"].as_str(), Some(spec().command.as_str()));
+            assert_eq!(entry["args"].as_array().unwrap().len(), 3);
+            assert_eq!(entry["startup_timeout_sec"].as_integer(), Some(30));
+            assert_eq!(entry["enabled"].as_bool(), Some(false));
+            assert_eq!(entry["env"]["SOME"].as_str(), Some("kept"));
+        }
+
+        for foreign in [
+            "[mcp_servers.appstore-connect]\ncommand = \"npx\"\nenv = { SOME = \"theirs\" }\n",
+            "[mcp_servers]\nappstore-connect = { command = \"npx\", env = { SOME = \"theirs\" } }\n",
+        ] {
+            let mut doc: DocumentMut = foreign.parse().unwrap();
+            let previous = apply_entry(&mut doc, &spec()).unwrap().unwrap();
+            assert_eq!(previous.existing, Existing::Foreign, "{foreign}");
+            let text = doc.to_string();
+            assert!(text.contains(&spec().command), "{text}");
+            assert!(!text.contains("theirs"), "{text}");
+        }
     }
 
     #[test]
@@ -362,8 +427,9 @@ model = "gpt-5-mini"
             let text = ui.text();
             assert!(
                 text.contains(
-                    "replaces the existing `appstore-connect` entry (appstore-connect-mcp, the \
-                     same profile; keys: command, args, env)"
+                    "updates `command` and `args` of the existing `appstore-connect` entry \
+                     (appstore-connect-mcp, the same profile; keys: command, args, env) and \
+                     keeps the rest"
                 ),
                 "{text}"
             );
@@ -374,17 +440,22 @@ model = "gpt-5-mini"
 
     #[test]
     fn foreign_and_other_profile_entries_need_explicit_answer() {
-        for (name, profile, describe) in [
+        for (name, describe, question) in [
             (
                 "other_asc",
-                "default",
-                "another server, not appstore-connect-mcp",
+                "It replaces the existing `other_asc` entry (another server, not \
+                 appstore-connect-mcp; keys: command, args, env).",
+                "Replace the other server `other_asc`?",
             ),
-            ("asc-work", "default", "another profile, `work`"),
+            (
+                "asc-work",
+                "of the existing `asc-work` entry (appstore-connect-mcp with another profile, \
+                 `work`; keys: command, args) and keeps the rest.",
+                "Change `asc-work` to profile `default`?",
+            ),
         ] {
             let target = ServerSpec {
                 name: name.into(),
-                profile: profile.into(),
                 ..spec()
             };
             let dir = tempfile::tempdir().unwrap();
@@ -403,6 +474,7 @@ model = "gpt-5-mini"
 
             let mut ui = answers(&["n"]);
             assert!(!register(&mut ui, dir.path(), &target, false).unwrap());
+            assert_eq!(ui.questions, [question]);
             assert_eq!(
                 fs::read_to_string(config_path(dir.path())).unwrap(),
                 EXISTING

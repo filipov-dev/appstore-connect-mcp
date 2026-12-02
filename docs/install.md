@@ -73,7 +73,9 @@ brew update && brew upgrade filipov-dev/tap/appstore-connect-mcp
 brew uninstall filipov-dev/tap/appstore-connect-mcp
 ```
 
-На macOS `connect` записывает в конфигурацию клиента путь, по которому был запущен бинарник, не раскрывая символических ссылок. Если запускать его как `appstore-connect-mcp` из `PATH` Homebrew, в записи окажется ссылка `…/bin/appstore-connect-mcp`, и после `brew upgrade` клиенты запускают новую версию без повторного подключения. В Linux система сообщает программе путь внутри `Cellar` с номером версии, и после обновления он перестаёт работать: повторите `connect` (или нажмите `f` на вкладке Clients в `appstore-connect-mcp ui`) либо один раз впишите в конфигурацию клиента путь, который печатает `command -v appstore-connect-mcp`.
+При установке через Homebrew (macOS и Linux) в конфигурацию клиента записывается ссылка `…/bin/appstore-connect-mcp`, а если её нет — `…/opt/appstore-connect-mcp/bin/appstore-connect-mcp`. После `brew upgrade` она ведёт на новую версию, и подключать клиентов заново не нужно: достаточно перезапустить их.
+
+Прежние версии в Linux записывали путь внутри `Cellar` с номером версии, и после обновления он перестаёт работать. Если такой путь уже есть в записи, один раз повторите `connect` или нажмите `f` на вкладке Clients в `appstore-connect-mcp ui`. Если замена записи Claude Code удалила бы её переменные окружения, `connect` и `f` ничего не меняют и показывают команду, которую нужно вписать вручную. Какие ещё записи не меняет `f` — в [справочнике CLI](cli.md#ui).
 
 ## Готовый архив
 

@@ -24,8 +24,8 @@ use serde_json::{Value, json};
 
 use crate::cli::serve::{self, Caller, Setup};
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
-use crate::clients::{EXE_STEM, Scope, ServerSpec, codex, shell_join};
-use crate::profiles::{DEFAULT_PROFILE, PROFILE_ENV, ProfileRepo, ProfileSettings};
+use crate::clients::{EXE_STEM, IDENTITY, Scope, ServerSpec, codex, shell_join};
+use crate::profiles::{ProfileRepo, ProfileSettings};
 use crate::ui::CaptureUi;
 
 const UI_HELP: &str = "\
@@ -57,7 +57,7 @@ pub async fn run(_args: UiArgs) -> anyhow::Result<()> {
     let adapter = AscAdapter {
         repo: ProfileRepo::open_default()?,
         keys: &KeyringStore,
-        exe: std::env::current_exe()
+        exe: mcp_kit::exe::registration_path()
             .map_err(|err| anyhow!("cannot determine the path of appstore-connect-mcp: {err}"))?,
         codex_home: codex::default_codex_home().ok(),
     };
@@ -138,11 +138,7 @@ impl ServiceAdapter for AscAdapter<'_> {
     }
 
     fn identity(&self) -> ServerIdentity<'_> {
-        ServerIdentity {
-            exe_stem: EXE_STEM,
-            default_profile: DEFAULT_PROFILE,
-            profile_env: PROFILE_ENV,
-        }
+        IDENTITY
     }
 
     fn load_profiles(&self) -> Result<Vec<ProfileView>, String> {
@@ -522,7 +518,7 @@ mod tests {
             scope,
             name: "asc-work".into(),
             command: PathBuf::from(TEST_EXE),
-            serve: parse_serve(&args, None, DEFAULT_PROFILE),
+            serve: parse_serve(&args, None, IDENTITY.default_profile),
             args,
             env_names: vec![],
             enabled: true,

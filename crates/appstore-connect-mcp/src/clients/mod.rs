@@ -7,9 +7,9 @@ use std::path::Path;
 
 use anyhow::{Context, bail};
 use clap::ValueEnum;
-use mcp_kit::registrations;
+use mcp_kit::registrations::{self, ServerIdentity};
 
-use crate::profiles::DEFAULT_PROFILE;
+use crate::profiles::{DEFAULT_PROFILE, PROFILE_ENV};
 
 /// Абсолютный путь к бинарнику для тестов. В Windows путь без буквы диска не абсолютный,
 /// поэтому `/usr/local/bin/...` там не годится.
@@ -32,6 +32,13 @@ pub const PROFILE_SERVER_PREFIX: &str = "asc-";
 /// Имя исполняемого файла `appstore-connect-mcp` без расширения: по нему узнаём свои записи
 /// в конфигурации клиентов.
 pub const EXE_STEM: &str = "appstore-connect-mcp";
+
+/// Как `mcp_kit::registrations` узнаёт записи этого бинарника.
+pub const IDENTITY: ServerIdentity<'static> = ServerIdentity {
+    exe_stem: EXE_STEM,
+    default_profile: DEFAULT_PROFILE,
+    profile_env: PROFILE_ENV,
+};
 
 /// Максимальная длина имени сервера.
 const MAX_SERVER_NAME_LEN: usize = 64;
@@ -144,8 +151,8 @@ pub struct ServerSpec {
 }
 
 impl ServerSpec {
-    /// `exe` — абсолютный путь к бинарнику. Путь не канонизируется: при установке через
-    /// Homebrew symlink в `bin/` переживает обновление версии, а путь в `Cellar` — нет.
+    /// `exe` — абсолютный путь к бинарнику, который переживает обновление
+    /// ([`mcp_kit::exe::registration_path`]). Путь не меняется.
     ///
     /// Аргументы — только `serve --profile <имя>`: всё остальное — настройки профиля.
     pub fn new(name: &str, exe: &Path, profile: &str) -> anyhow::Result<Self> {

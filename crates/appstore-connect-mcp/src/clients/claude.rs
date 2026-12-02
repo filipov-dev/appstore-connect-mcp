@@ -7,8 +7,10 @@ use std::io;
 use std::process::Command;
 
 use anyhow::{Context, bail};
+use mcp_kit::registrations::ConfigPaths;
+use mcp_kit::replacement::{self, ClaudeScope, NewEntry, Replacement};
 
-use super::{Existing, Scope, ServerSpec, shell_join};
+use super::{Existing, IDENTITY, Scope, ServerSpec, shell_join};
 use crate::ui::Ui;
 
 /// Имя исполняемого файла Claude Code CLI.
@@ -133,6 +135,43 @@ fn run_checked(runner: &mut dyn CommandRunner, args: &[String]) -> anyhow::Resul
     runner
         .run(CLAUDE_PROGRAM, args)
         .with_context(|| format!("failed to run `{}`", display(args)))
+}
+
+/// Есть ли уже ровно такая запись: `true` — менять нечего. Вызывается до любых изменений:
+/// если у записи есть переменные окружения, которые пропадут при замене, это ошибка.
+///
+/// Читается только файл области `scope`. Если он есть, но не разобрался, переменных в нём не
+/// видно, поэтому это тоже ошибка.
+pub fn is_up_to_date(paths: &ConfigPaths, scope: Scope, spec: &ServerSpec) -> anyhow::Result<bool> {
+    let name = spec.name.as_str();
+    let new = NewEntry {
+        scope: match scope {
+            Scope::User => ClaudeScope::User,
+            Scope::Project => ClaudeScope::Project,
+        },
+        name,
+        command: spec.command.as_ref(),
+        args: &spec.args,
+    };
+    match replacement::check(paths, &IDENTITY, new) {
+        Err(problem) => bail!(
+            "cannot check whether Claude Code already has MCP server `{name}`: {problem}; \
+             nothing was changed. Fix the file and re-run connect"
+        ),
+        Ok(Replacement::Allowed) => Ok(false),
+        Ok(Replacement::UpToDate) => Ok(true),
+        Ok(Replacement::LosesEnv(names)) => bail!(
+            "Claude Code ({} scope) already has MCP server `{name}` with environment variables \
+             ({}), and the new entry would lose them; nothing was changed. Edit the entry by \
+             hand in the Claude Code config so that it runs `{}`. If you do not need the \
+             variables, remove the entry with `{}` and re-run connect. To keep the entry as it \
+             is, re-run connect with another --name",
+            scope.as_str(),
+            names.join(", "),
+            spec.display(),
+            display(&remove_args(scope, name))
+        ),
+    }
 }
 
 /// Регистрирует сервер в Claude Code. Возвращает `false`, если пользователь отказался.

@@ -19,6 +19,7 @@ use anyhow::{Context, bail};
 use appstore_connect_api::ApiKey;
 use appstore_connect_api::auth::{AuthError, KeyStore, KeyringStore};
 use clap::Args;
+use mcp_kit::registrations::ConfigPaths;
 
 use super::ProfileArg;
 use crate::clients::claude::{self, CommandRunner, SystemRunner};
@@ -55,6 +56,14 @@ other settings in `appstore-connect-mcp ui`.
 One profile is one App Store Connect account. The server name in the client is \
 appstore-connect for the default profile and asc-<profile> for others, so that tool names \
 mcp__<server>__<tool> stay within the 64-character limit of clients.
+
+An entry with the same name that runs this profile is updated after confirmation (or with \
+--yes). An entry that runs another profile or another server changes only after an explicit \
+answer in the terminal, never with --yes. In Codex, an entry that runs appstore-connect-mcp \
+gets only a new command and arguments and keeps its other fields; another server is replaced \
+completely. In Claude Code, the entry is removed and added again: if an entry that runs \
+appstore-connect-mcp would lose its environment variables, connect changes nothing, exits with \
+an error and says what to do. If the entry already runs this command, it stays as is.
 
 With --no-input (alias --silent) nothing is asked and no browser is opened: a new key needs \
 --key-file and --issuer-id or --individual (unless saved in the profile), and changing the \
@@ -99,7 +108,7 @@ pub struct ConnectArgs {
     /// Do not ask for confirmation before changing the client config.
     ///
     /// An entry with the same name that runs another server or another profile is never
-    /// replaced with --yes.
+    /// changed with --yes.
     #[arg(long, short = 'y')]
     pub yes: bool,
     /// Do not check the key against the App Store Connect API.
@@ -126,8 +135,8 @@ impl ConnectArgs {
 }
 
 pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
-    let exe =
-        std::env::current_exe().context("cannot determine the path of appstore-connect-mcp")?;
+    let exe = mcp_kit::exe::registration_path()
+        .context("cannot determine the path of appstore-connect-mcp")?;
     let codex_home = match args.client {
         ClientKind::Codex => codex::default_codex_home()?,
         ClientKind::ClaudeCode => PathBuf::new(),
@@ -141,6 +150,7 @@ pub async fn run(args: ConnectArgs) -> anyhow::Result<()> {
         ui: &mut TerminalUi,
         exe,
         codex_home,
+        paths: ConfigPaths::discover(std::env::current_dir().ok().as_deref()),
         guide: Guide::detect(args.no_browser),
     };
     connect(&mut env, &args).await
@@ -156,6 +166,8 @@ pub struct ConnectEnv<'a, V> {
     pub ui: &'a mut dyn Ui,
     pub exe: PathBuf,
     pub codex_home: PathBuf,
+    /// Где искать прежнюю запись Claude Code.
+    pub paths: ConfigPaths,
     /// Браузер и каталог загрузок для пошагового мастера (решается в `run`).
     pub guide: Guide,
 }
@@ -188,9 +200,15 @@ pub async fn connect<V: KeyVerifier>(
         .repo
         .get(profile)?
         .unwrap_or_else(ProfileSettings::new_profile);
-    match client {
-        ClientKind::ClaudeCode => claude::ensure_available(env.runner)?,
-        ClientKind::Codex => codex::ensure_scope(args.scope)?,
+    let up_to_date = match client {
+        ClientKind::ClaudeCode => claude::is_up_to_date(&env.paths, args.scope, &spec)?,
+        ClientKind::Codex => {
+            codex::ensure_scope(args.scope)?;
+            false
+        }
+    };
+    if client == ClientKind::ClaudeCode && !up_to_date {
+        claude::ensure_available(env.runner)?;
     }
     if let Some(warning) = long_name_warning(&name) {
         env.ui.say(&warning);
@@ -228,24 +246,36 @@ pub async fn connect<V: KeyVerifier>(
         env.repo.path().display()
     ));
 
-    let registered = match client {
-        ClientKind::ClaudeCode => claude::register(env.runner, ui, args.scope, &spec, args.yes)?,
-        ClientKind::Codex => codex::register(ui, &env.codex_home, &spec, args.yes)?,
-    };
-    if registered {
+    if up_to_date {
         ui.say(&format!(
-            "Done: {} now runs `{}` as MCP server `{}`. Restart the client to pick it up.",
-            client.display_name(),
+            "Claude Code ({} scope) already runs `{}` as MCP server `{}`; its config was not \
+             changed.",
+            args.scope.as_str(),
             spec.display(),
             spec.name
         ));
     } else {
-        ui.say(&format!(
-            "{} config was not changed. The key and the profile are kept; re-run \
-             `appstore-connect-mcp connect {} --profile {profile}` to register later.",
-            client.display_name(),
-            client.name()
-        ));
+        let registered = match client {
+            ClientKind::ClaudeCode => {
+                claude::register(env.runner, ui, args.scope, &spec, args.yes)?
+            }
+            ClientKind::Codex => codex::register(ui, &env.codex_home, &spec, args.yes)?,
+        };
+        if registered {
+            ui.say(&format!(
+                "Done: {} now runs `{}` as MCP server `{}`. Restart the client to pick it up.",
+                client.display_name(),
+                spec.display(),
+                spec.name
+            ));
+        } else {
+            ui.say(&format!(
+                "{} config was not changed. The key and the profile are kept; re-run \
+                 `appstore-connect-mcp connect {} --profile {profile}` to register later.",
+                client.display_name(),
+                client.name()
+            ));
+        }
     }
     ui.say(&format!(
         "Change the access and the other settings of the profile in `{EXE_STEM} ui`."
@@ -418,6 +448,7 @@ mod tests {
         }
 
         async fn connect(&mut self, args: &ConnectArgs) -> anyhow::Result<()> {
+            let paths = self.paths();
             let mut env = ConnectEnv {
                 store: &self.store,
                 repo: &self.repo,
@@ -426,12 +457,37 @@ mod tests {
                 ui: &mut self.ui,
                 exe: PathBuf::from(TEST_EXE),
                 codex_home: self.codex_home.clone(),
+                paths,
                 guide: Guide {
                     browser: self.browser,
                     downloads: self.downloads.clone(),
                 },
             };
             connect(&mut env, args).await
+        }
+
+        fn paths(&self) -> ConfigPaths {
+            ConfigPaths {
+                claude_json: Some(self.dir.path().join(".claude.json")),
+                project_mcp_json: Some(self.dir.path().join(".mcp.json")),
+                codex_config: None,
+            }
+        }
+
+        /// Запись `appstore-connect` в файле Claude Code области `scope`.
+        fn claude_entry(&self, scope: Scope, command: &str, args: &[&str], env: &[&str]) {
+            let env: serde_json::Map<_, _> = env
+                .iter()
+                .map(|name| ((*name).to_owned(), "secret-value".into()))
+                .collect();
+            let json = serde_json::json!({ "mcpServers": { "appstore-connect": {
+                "command": command, "args": args, "env": env
+            } } });
+            let path = match scope {
+                Scope::User => self.paths().claude_json,
+                Scope::Project => self.paths().project_mcp_json,
+            };
+            fs::write(path.unwrap(), json.to_string()).unwrap();
         }
 
         fn codex_config(&self) -> Option<String> {
@@ -869,6 +925,115 @@ mod tests {
         );
         assert_eq!(fx.settings("work").client.as_deref(), Some("claude-code"));
         assert!(fx.codex_config().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_claude_entry_that_would_lose_its_environment_is_not_replaced() {
+        for scope in [Scope::User, Scope::Project] {
+            for profile in ["default", "work"] {
+                let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE);
+                let before = fx.settings(DEFAULT_PROFILE);
+                fx.claude_entry(
+                    scope,
+                    "/old/appstore-connect-mcp",
+                    &["serve", "--profile", profile],
+                    &["HTTPS_PROXY", crate::profiles::PROFILE_ENV, "RUST_LOG"],
+                );
+                for yes in [false, true] {
+                    let mut args = args(ClientKind::ClaudeCode);
+                    args.scope = scope;
+                    args.yes = yes;
+                    let err = fx.connect(&args).await.unwrap_err().to_string();
+                    for part in [
+                        "`appstore-connect`".to_owned(),
+                        "(HTTPS_PROXY, RUST_LOG)".to_owned(),
+                        "would lose them".to_owned(),
+                        ServerSpec::new("x", Path::new(TEST_EXE), DEFAULT_PROFILE)
+                            .unwrap()
+                            .display(),
+                        format!(
+                            "`claude mcp remove --scope {} appstore-connect`",
+                            scope.as_str()
+                        ),
+                    ] {
+                        assert!(err.contains(&part), "{part}: {err}");
+                    }
+                    assert!(!err.contains("secret-value"), "{err}");
+                }
+                // Ни вызовов `claude`, ни вопросов, ни изменений профиля.
+                assert!(fx.runner.calls.is_empty(), "{:?}", fx.runner.calls);
+                assert!(fx.ui.output.is_empty() && fx.ui.questions.is_empty());
+                assert_eq!(fx.settings(DEFAULT_PROFILE), before);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_claude_entry_is_left_alone() {
+        for scope in [Scope::User, Scope::Project] {
+            let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE);
+            let serve = ["serve", "--profile", DEFAULT_PROFILE];
+            fx.claude_entry(scope, TEST_EXE, &serve, &["HTTPS_PROXY"]);
+            let mut args = args(ClientKind::ClaudeCode);
+            args.scope = scope;
+            // Остальное `connect` делает как обычно.
+            args.vendor_number = Some("80000002".into());
+            fx.connect(&args).await.unwrap();
+            assert!(fx.runner.calls.is_empty(), "{:?}", fx.runner.calls);
+            assert!(fx.ui.questions.is_empty(), "{:?}", fx.ui.questions);
+            let text = fx.ui.text();
+            assert!(text.contains("config was not changed"), "{text}");
+            assert!(!text.contains("Done:"), "{text}");
+            assert_eq!(
+                fx.settings(DEFAULT_PROFILE).vendor_number.as_deref(),
+                Some("80000002")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn other_claude_entries_are_registered_as_before() {
+        let own = "/old/appstore-connect-mcp";
+        let serve = ["serve", "--profile", DEFAULT_PROFILE];
+        for (scope, command, env) in [
+            (Scope::User, own, &[][..]),
+            // Переменную профиля заменяет `--profile`.
+            (Scope::User, own, &[crate::profiles::PROFILE_ENV][..]),
+            // Другая область и чужая запись: о них спросит `claude::register`.
+            (Scope::Project, own, &["HTTPS_PROXY"][..]),
+            (Scope::User, "npx", &["HTTPS_PROXY"][..]),
+        ] {
+            let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE);
+            fx.claude_entry(scope, command, &serve, env);
+            let mut args = args(ClientKind::ClaudeCode);
+            args.yes = true;
+            fx.connect(&args).await.unwrap();
+            let spec = ServerSpec::new("appstore-connect", Path::new(TEST_EXE), DEFAULT_PROFILE);
+            assert_eq!(
+                fx.runner.calls,
+                [
+                    vec!["--version".to_owned()],
+                    claude::add_args(Scope::User, &spec.unwrap())
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_claude_config_is_an_error() {
+        let mut fx = Fixture::new().with_stored_key(DEFAULT_PROFILE);
+        fs::write(fx.paths().claude_json.unwrap(), "{").unwrap();
+        let mut args = args(ClientKind::ClaudeCode);
+        args.yes = true;
+        let err = fx.connect(&args).await.unwrap_err().to_string();
+        assert!(err.contains(".claude.json"), "{err}");
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert!(fx.runner.calls.is_empty());
+
+        // Файл другой области не мешает.
+        args.scope = Scope::Project;
+        fx.connect(&args).await.unwrap();
+        assert_eq!(fx.runner.calls.len(), 2);
     }
 
     #[tokio::test]

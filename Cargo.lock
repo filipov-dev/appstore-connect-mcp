@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "appstore-connect-api"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
  "insta",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "appstore-connect-mcp"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "appstore-connect-api",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "appstore-connect-mcp-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "appstore-connect-api",
  "base64 0.22.1",
@@ -2363,8 +2363,8 @@ dependencies = [
 
 [[package]]
 name = "mcp-kit"
-version = "0.3.0"
-source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.3.0#95460aa644653e551fc1fec7cfd5e57d656b4b9e"
+version = "0.3.1"
+source = "git+https://git.sourcecraft.dev/filipov-dev/mcp-kit.git?tag=v0.3.1#dde627a0843730025d7799fa9989a9ac2715274f"
 dependencies = [
  "clap",
  "dirs",

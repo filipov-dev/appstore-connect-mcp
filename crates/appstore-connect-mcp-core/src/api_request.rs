@@ -226,7 +226,7 @@ pub fn prepare(
     };
 
     // Уровень доступа — по операции, которой соответствует путь.
-    let route = route(method, &request.path);
+    let route = route(method, &request.path).map_err(ToolError::new)?;
     if !max_access.allows(route.access) {
         return Err(ToolError::new(format!(
             "`{} {}` {} data in App Store Connect and needs {} access, but the server runs with \
@@ -569,6 +569,35 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn path_normalization_does_not_lower_the_access_level() {
+        // Отправка на ревью — уровень удаления; запись пути, которую API приведёт к ней, не
+        // проходит по уровню записи.
+        for path in [
+            "/v1/reviewSubmissions;",
+            "/v1/reviewSubmissions;x=1",
+            "/v1/reviewSubmissions%3B",
+            "/v1/reviewSubmissions%20",
+            "/v1/reviewSubmissions.json",
+            "/v1/reviewSubmissions.",
+            "/v1/betaGroup%2573/1/relationships/betaTesters",
+            "/v1/betaGroups%2F1/relationships/betaTesters",
+        ] {
+            let result = prepare_with(
+                json!({"method": "POST", "path": path, "body": {"data": {}}}),
+                AccessLevel::Write,
+            );
+            assert!(result.is_err(), "{path}");
+        }
+        // Неизвестный путь с подозрительным сегментом отклоняется при любом уровне.
+        let err = prepare_with(
+            json!({"method": "POST", "path": "/v1/unknownThings%20", "body": {"data": {}}}),
+            AccessLevel::Destructive,
+        )
+        .unwrap_err();
+        assert!(err.message().contains("cannot be checked"), "{err}");
     }
 
     #[test]

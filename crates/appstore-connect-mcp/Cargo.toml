@@ -9,13 +9,13 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow = "1.0.104"
-appstore-connect-api = { version = "0.4.1", path = "../appstore-connect-api" }
-appstore-connect-mcp-core = { version = "0.4.1", path = "../appstore-connect-mcp-core" }
+appstore-connect-api = { version = "0.4.2", path = "../appstore-connect-api" }
+appstore-connect-mcp-core = { version = "0.4.2", path = "../appstore-connect-mcp-core" }
 base64 = "0.22.1"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 dirs = "7.0.0"
-mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.3.1" }
-rmcp = { version = "3.8.0", default-features = false, features = ["server", "transport-io"] }
+mcp-kit = { git = "https://git.sourcecraft.dev/filipov-dev/mcp-kit.git", tag = "v0.3.2" }
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
@@ -32,7 +32,7 @@ nix = { version = "0.29.0", default-features = false, features = ["signal"] }
 
 [dev-dependencies]
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "pem", "std"] }
-rmcp = { version = "3.8.0", default-features = false, features = ["client", "server"] }
+rmcp = { version = "3.12.1", default-features = false, features = ["client", "server"] }
 serde_json = "1.0.154"
 tempfile = "3.27.0"
 wiremock = "0.6.5"

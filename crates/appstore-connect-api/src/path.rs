@@ -39,8 +39,10 @@ pub fn is_api_version(segment: &str) -> bool {
 /// Требования:
 /// - начинается с версии API (`/v1/`, `/v2/`, ... — см. [`is_api_version`]), поэтому не
 ///   может быть `//`, схемой или хостом;
-/// - содержит только символы `pchar` из RFC 3986 и `/`: `?`, `#`, `\`, пробелы,
-///   управляющие и не-ASCII символы отклоняются (query передаётся отдельно);
+/// - содержит только символы `pchar` из RFC 3986 без `;` и `/`: `?`, `#`, `\`, `;`, пробелы,
+///   управляющие и не-ASCII символы отклоняются (query передаётся отдельно; `;` серверы на
+///   Java считают началом параметров сегмента и отрезают, поэтому путь с ним может попасть
+///   не на ту операцию, по которой проверен уровень доступа);
 /// - `%` всегда образует корректную тройку `%XX`;
 /// - нет пустых сегментов (`//`) кроме завершающего `/`;
 /// - ни один сегмент ни в исходном, ни в раскодированном виде не равен `.` или `..`,
@@ -58,6 +60,12 @@ pub fn validate_relative_path(path: &str) -> Result<(), ApiError> {
     }
     if path.starts_with("//") {
         return invalid("the path must not start with `//`");
+    }
+    if path.contains(';') {
+        return invalid(
+            "`;` is not allowed in the path: the API may cut a path segment at `;`, so the \
+             request could reach another operation",
+        );
     }
     if let Some(c) = path.chars().find(|c| !is_allowed_char(*c)) {
         return Err(ApiError::InvalidPath(format!(
@@ -139,7 +147,7 @@ where
     Ok(out)
 }
 
-/// `pchar` из RFC 3986 плюс разделитель `/`; `%` проверяется отдельно.
+/// `pchar` из RFC 3986 без `;` плюс разделитель `/`; `%` проверяется отдельно.
 fn is_allowed_char(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(
@@ -156,7 +164,6 @@ fn is_allowed_char(c: char) -> bool {
                 | '*'
                 | '+'
                 | ','
-                | ';'
                 | '='
                 | ':'
                 | '@'
@@ -215,6 +222,55 @@ fn segment_is_safe(segment: &str) -> bool {
     }
     // Слишком глубокое вложенное кодирование — подозрительно, отклоняем.
     false
+}
+
+/// Сегмент пути и его percent-раскодированные варианты: исходный текст и результат каждого
+/// раунда декодирования, пока он меняется (не больше [`MAX_DECODE_ROUNDS`] раундов).
+pub fn decoded_variants(segment: &str) -> Vec<String> {
+    let mut variants = vec![segment.to_string()];
+    for _ in 0..MAX_DECODE_ROUNDS {
+        let Some(last) = variants.last() else { break };
+        if !last.contains('%') {
+            break;
+        }
+        let decoded = percent_decode_str(last).decode_utf8_lossy().into_owned();
+        if decoded == *last {
+            break;
+        }
+        variants.push(decoded);
+    }
+    variants
+}
+
+/// Сегменты пути так, как их может увидеть маршрутизатор API после своей нормализации:
+/// сегменты полностью раскодированы, закодированные `/` и `\` делят путь заново, пустые
+/// сегменты выброшены, а каждый сегмент приведён [`normalize_segment`].
+///
+/// Нужна, чтобы уровень доступа нельзя было понизить записью пути, которую API приведёт к
+/// пути другой операции: `reviewSubmissions%3B`, `betaGroups%20`, `apps%2F1`.
+pub fn normalized_segments(path: &str) -> Vec<String> {
+    let path = path.trim_start_matches('/');
+    let mut joined = String::with_capacity(path.len());
+    for (index, segment) in path.split('/').enumerate() {
+        if index > 0 {
+            joined.push('/');
+        }
+        let variants = decoded_variants(segment);
+        joined.push_str(variants.last().map_or(segment, String::as_str));
+    }
+    joined
+        .split(['/', '\\'])
+        .map(normalize_segment)
+        .filter(|segment| !segment.is_empty())
+        .collect()
+}
+
+/// Сегмент без параметров после `;`, пробельных символов и завершающих точек, в нижнем
+/// регистре: так его могут привести серверы на Java (параметры сегмента, `trim`, суффикс).
+pub fn normalize_segment(segment: &str) -> String {
+    let head = segment.split(';').next().unwrap_or_default();
+    let compact: String = head.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.trim_end_matches('.').to_lowercase()
 }
 
 /// Укорачивает путь для текста ошибки, чтобы не раздувать ответ MCP.
@@ -304,6 +360,10 @@ mod tests {
             "/v1/apps/{id}",
             "/v1/apps/кириллица",
             "/v1/apps/x\u{0}",
+            // `;` серверы на Java считают началом параметров сегмента.
+            "/v1/reviewSubmissions;",
+            "/v1/reviewSubmissions;x=1",
+            "/v1/apps;/1",
         ] {
             assert!(
                 matches!(validate_relative_path(path), Err(ApiError::InvalidPath(_))),
@@ -332,6 +392,43 @@ mod tests {
         let p = params(&[("id", "файл")]);
         let rendered = render_path("/v1/apps/{id}", |n| p.get(n).cloned()).unwrap();
         assert_eq!(rendered, "/v1/apps/%D1%84%D0%B0%D0%B9%D0%BB");
+    }
+
+    #[test]
+    fn render_encodes_semicolon() {
+        // `;` в значении кодируется и не ломает проверку пути.
+        let p = params(&[("id", "a;b=c")]);
+        let rendered = render_path("/v1/apps/{id}/builds", |n| p.get(n).cloned()).unwrap();
+        assert_eq!(rendered, "/v1/apps/a%3Bb%3Dc/builds");
+    }
+
+    #[test]
+    fn decodes_variants_up_to_three_rounds() {
+        assert_eq!(decoded_variants("apps"), ["apps"]);
+        assert_eq!(
+            decoded_variants("betaGroup%2573"),
+            ["betaGroup%2573", "betaGroup%73", "betaGroups"]
+        );
+        assert_eq!(decoded_variants("a%252525").len(), 4);
+    }
+
+    #[test]
+    fn normalizes_segments_like_the_api_server() {
+        for (path, expected) in [
+            ("/v1/reviewSubmissions", vec!["v1", "reviewsubmissions"]),
+            ("/v1/reviewSubmissions%3B", vec!["v1", "reviewsubmissions"]),
+            (
+                "/v1/reviewSubmissions%3Bx=1/",
+                vec!["v1", "reviewsubmissions"],
+            ),
+            ("/v1/betaGroup%2573/1", vec!["v1", "betagroups", "1"]),
+            ("/v1/betaGroups%20", vec!["v1", "betagroups"]),
+            ("/v1/beta%09Groups.", vec!["v1", "betagroups"]),
+            ("/v1/betaGroups%2F1", vec!["v1", "betagroups", "1"]),
+            ("/v1/betaGroups%255C1", vec!["v1", "betagroups", "1"]),
+        ] {
+            assert_eq!(normalized_segments(path), expected, "{path}");
+        }
     }
 
     #[test]
